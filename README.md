@@ -41,9 +41,17 @@ persistence.
 ```bash
 npm install
 npx wrangler d1 migrations apply secret-santa --local
-npm run dev            # http://localhost:8787
-npm test               # draw algorithm tests
+npm run dev            # http://localhost:8787/secret-santa/
+npm test               # draw algorithm and validation tests
 ```
+
+## Where it lives
+
+The Worker is mounted under a path on a shared domain
+(`routes` + `vars.BASE_PATH` in `wrangler.jsonc`, e.g. `gosu.team/secret-santa`).
+The Worker strips the prefix itself and rewrites the page's `<base href>`, so the
+front end needs no build step for it. Remove `routes`/`BASE_PATH` (and set
+`workers_dev: true`) to serve it at the root of a `*.workers.dev` subdomain instead.
 
 ## Deploy to Cloudflare
 

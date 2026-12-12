@@ -7,7 +7,7 @@
     "directory": "./public",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*"]
+    "run_worker_first": true
   },
   "d1_databases": [
     {
@@ -27,6 +27,10 @@
   // Nightly retention sweep (see `scheduled` in src/index.js): groups whose
   // exchange date / creation / draw is older than RETENTION_DAYS are deleted.
   "triggers": { "crons": ["17 4 * * *"] },
-  "vars": { "RETENTION_DAYS": "90" },
+  "vars": { "RETENTION_DAYS": "90", "BASE_PATH": "/secret-santa" },
+  // Where it lives: a path on the team site. The Worker strips the prefix itself
+  // (BASE_PATH); on *.workers.dev / localhost it serves at the root instead.
+  "routes": [{ "pattern": "gosu.team/secret-santa*", "zone_name": "gosu.team" }],
+  "workers_dev": false,
   "observability": { "enabled": true }
 }

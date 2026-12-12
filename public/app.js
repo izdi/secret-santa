@@ -19,6 +19,13 @@ const NAME_MAX = 40;
 const GROUP_NAME_MAX = 80;
 const REPO_URL = ''; // optional: public repository link shown in the footer
 
+// The app may live under a path prefix (the Worker rewrites <base href> to it).
+// Every internal path goes through withBase(); the router strips it again.
+const BASE = new URL(document.baseURI).pathname.replace(/\/+$/, '');
+function withBase(path) {
+  return `${BASE}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
 // ---------------------------------------------------------------------------
 // DOM helper
 // ---------------------------------------------------------------------------
@@ -72,7 +79,7 @@ async function request(method, path, { body, token } = {}) {
   if (token) headers.Authorization = `Bearer ${token}`;
   let res;
   try {
-    res = await fetch(path, {
+    res = await fetch(withBase(path), {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -323,7 +330,7 @@ function errorPanel(title, message, { backHome = true } = {}) {
   return panel(
     h('h1', { text: title }),
     h('p', { class: 'lead', text: message }),
-    backHome ? h('a', { class: 'btn btn-primary', href: '/' }, icon('house', 'me-1'), 'Back to home') : null,
+    backHome ? h('a', { class: 'btn btn-primary', href: withBase('/') }, icon('house', 'me-1'), 'Back to home') : null,
   );
 }
 
@@ -381,7 +388,7 @@ function setBusy(button, busy, busyLabel) {
 }
 
 function absoluteUrl(path) {
-  return `${location.origin}${path}`;
+  return `${location.origin}${withBase(path)}`;
 }
 
 function wishlistBlock(text, emptyText) {
@@ -424,7 +431,7 @@ function setTitle(part) {
 async function render() {
   const seq = ++renderSeq;
   runCleanups();
-  const path = location.pathname.replace(/\/{2,}/g, '/');
+  const path = appPath(location.pathname);
   let match = null;
   for (const route of routes) {
     const m = route.pattern.exec(path);
@@ -453,6 +460,13 @@ async function render() {
   }
 }
 
+// Path inside the app: the current pathname with the base prefix removed.
+function appPath(pathname) {
+  let path = pathname.replace(/\/{2,}/g, '/');
+  if (BASE && (path === BASE || path.startsWith(`${BASE}/`))) path = path.slice(BASE.length);
+  return path || '/';
+}
+
 // "#create" is the navbar button: on the home page it just brings the group
 // name field into view and focuses it (no second "Create a group" screen).
 function jumpToHash(hash) {
@@ -465,8 +479,9 @@ function jumpToHash(hash) {
 }
 
 function navigate(to, { replace = false } = {}) {
-  if (replace) history.replaceState({}, '', to);
-  else history.pushState({}, '', to);
+  const href = withBase(to);
+  if (replace) history.replaceState({}, '', href);
+  else history.pushState({}, '', href);
   render();
 }
 
@@ -475,7 +490,9 @@ document.addEventListener('click', (e) => {
   const a = e.target.closest('a[href]');
   if (!a || a.target === '_blank' || a.hasAttribute('download') || a.getAttribute('rel') === 'external') return;
   const url = new URL(a.href, location.href);
-  if (url.origin !== location.origin || url.pathname.startsWith('/api/')) return;
+  if (url.origin !== location.origin) return;
+  if (BASE && url.pathname !== BASE && !url.pathname.startsWith(`${BASE}/`)) return;
+  if (appPath(url.pathname).startsWith('/api/')) return;
   e.preventDefault();
   const same = url.pathname === location.pathname && url.search === location.search;
   if (same && url.hash) {
@@ -486,7 +503,7 @@ document.addEventListener('click', (e) => {
     return;
   }
   if (same) { window.scrollTo(0, 0); return; }
-  navigate(url.pathname + url.search + url.hash);
+  navigate(appPath(url.pathname) + url.search + url.hash);
 });
 
 window.addEventListener('popstate', render);
@@ -528,7 +545,7 @@ function myGroupsSection() {
     if (!current.length) { section.remove(); return; }
     if (!section.isConnected) host.append(section);
     for (const g of current) {
-      const href = g.role === 'admin' ? `/g/${enc(g.groupId)}/admin/${enc(g.token)}` : `/g/${enc(g.groupId)}/p/${enc(g.token)}`;
+      const href = withBase(g.role === 'admin' ? `/g/${enc(g.groupId)}/admin/${enc(g.token)}` : `/g/${enc(g.groupId)}/p/${enc(g.token)}`);
       const forget = h('button', { type: 'button', class: 'btn btn-sm btn-outline-secondary btn-icon', 'aria-label': `Forget ${g.name || 'group'}`, title: 'Forget this group' }, icon('x-lg'));
       forget.addEventListener('click', async () => {
         const ok = await inlineConfirm(forget, { question: 'Forget this group?', detail: 'This only removes it from this browser. The link keeps working if you saved it elsewhere.', confirmText: 'Forget' });
@@ -583,7 +600,7 @@ function createGroupSection({ onCreated } = {}) {
   const form = h('form', { novalidate: true, 'aria-label': 'Create a group' }, fields.el, submit);
   const section = panel(
     h('div', { class: 'hero', id: 'create' },
-      h('img', { class: 'hero__art mb-2', src: '/images/gift.svg', alt: '', width: 96, height: 96 }),
+      h('img', { class: 'hero__art mb-2', src: withBase('/images/gift.svg'), alt: '', width: 96, height: 96 }),
       h('h1', { class: 'display-6', text: 'Secret Santa, the easy way' }),
       h('p', { class: 'lead', text: 'Create a group, share one link, everyone draws a name. No accounts, no email.' }),
       form));
@@ -617,7 +634,7 @@ function adminLinkCreatedSection(group, adminToken) {
     h('p', { class: 'warning-box mb-3' }, icon('exclamation-triangle-fill', 'me-1'), h('strong', null, 'Save this organizer link'), ', it is the only way to manage the group.'),
     save,
     linkText(url, 'Organizer link'),
-    h('a', { class: 'btn btn-outline-success w-100 mt-3', href: adminPath }, icon('sliders', 'me-1'), 'Open organizer page'));
+    h('a', { class: 'btn btn-outline-success w-100 mt-3', href: withBase(adminPath) }, icon('sliders', 'me-1'), 'Open organizer page'));
 }
 
 // ---------------------------------------------------------------------------
@@ -677,7 +694,7 @@ async function joinView({ id }) {
     h('h1', { text: group.name }),
     groupMeta(group),
     group.exclusionCount > 0 ? h('p', { class: 'small text-muted mt-2 mb-0' }, icon('people-fill', 'me-1'), `The organizer set ${group.exclusionCount} exclusion pair${group.exclusionCount === 1 ? '' : 's'} (people who must not draw each other).`) : null,
-    adminMine ? h('p', { class: 'mt-3 mb-0' }, h('a', { class: 'btn btn-outline-success', href: `/g/${enc(group.id)}/admin/${enc(adminMine.token)}` }, icon('sliders', 'me-1'), 'You organize this group - open organizer page')) : null,
+    adminMine ? h('p', { class: 'mt-3 mb-0' }, h('a', { class: 'btn btn-outline-success', href: withBase(`/g/${enc(group.id)}/admin/${enc(adminMine.token)}`) }, icon('sliders', 'me-1'), 'You organize this group - open organizer page')) : null,
   );
 
   const names = h('div');
@@ -704,7 +721,7 @@ async function joinView({ id }) {
       pill('You joined', 'gold'),
       h('h3', { class: 'calendar-door__title', text: `Welcome back${mine.participantName ? ', ' + mine.participantName : ''}!` }),
       h('p', null, group.status === 'drawn' ? 'The draw is done - open your personal page to see who you are gifting.' : 'The draw has not happened yet. Open your personal page to edit your wishlist and check back later.'),
-      h('a', { class: 'btn btn-success btn-lg w-100', href: `/g/${enc(group.id)}/p/${enc(mine.token)}` }, icon('envelope-heart', 'me-1'), 'Open my page'));
+      h('a', { class: 'btn btn-success btn-lg w-100', href: withBase(`/g/${enc(group.id)}/p/${enc(mine.token)}`) }, icon('envelope-heart', 'me-1'), 'Open my page'));
     if (group.status !== 'drawn') {
       // Shared device: let another person join from the same browser.
       const other = h('button', { type: 'button', class: 'btn btn-link mt-2 px-0' }, icon('person-plus', 'me-1'), `Not ${mine.participantName || 'you'}? Join as someone else`);
@@ -767,7 +784,7 @@ function joinedSection(group, participant, token) {
     save,
     linkText(url, 'Your personal link'),
     h('p', { class: 'hint-line mb-3' }, icon('exclamation-triangle-fill', 'me-1'), 'Keep this link, it is the only way back in.'),
-    h('a', { class: 'btn btn-outline-success w-100', href: path }, icon('envelope-heart', 'me-1'), 'Open my page'));
+    h('a', { class: 'btn btn-outline-success w-100', href: withBase(path) }, icon('envelope-heart', 'me-1'), 'Open my page'));
 }
 
 // ---------------------------------------------------------------------------
@@ -929,7 +946,7 @@ function personalLinkCard(group, token) {
     h('p', { class: 'small', text: 'Keep it, it is the only way back in.' }),
     save,
     linkText(url, 'Your personal link'),
-    h('div', { class: 'mt-2' }, h('a', { class: 'btn btn-link px-0', href: `/g/${enc(group.id)}` }, icon('people', 'me-1'), 'See who else is in the group')));
+    h('div', { class: 'mt-2' }, h('a', { class: 'btn btn-link px-0', href: withBase(`/g/${enc(group.id)}`) }, icon('people', 'me-1'), 'See who else is in the group')));
 }
 
 // ---- Anonymous notes --------------------------------------------------------

@@ -1,5 +1,6 @@
 // Secret Santa Worker: /api/* is handled here, everything else is served from
 // the static assets binding (SPA fallback configured in wrangler.jsonc).
+// Optionally mounted under a path prefix, see basePath() at the bottom.
 
 import * as db from './db.js';
 import { randomId, randomToken, sha256Hex, timingSafeEqual } from './crypto.js';
@@ -474,20 +475,64 @@ async function purgeExpired(env) {
   if (removed) console.log(`Retention sweep removed ${removed} expired group(s)`);
 }
 
+// The app can be mounted under a path prefix (env.BASE_PATH, e.g. "/secret-santa"
+// on a shared domain) or at the root (workers.dev, local dev). In prefixed mode the
+// prefix is stripped before routing, redirects coming back from the assets binding
+// get it re-added, and the SPA shell's <base href> is rewritten so every relative
+// URL in the page resolves under the prefix.
+function basePath(env) {
+  const raw = (env.BASE_PATH || '').trim();
+  if (!raw || raw === '/') return '';
+  return `/${raw.replace(/^\/+|\/+$/g, '')}`;
+}
+
+async function handleApi(request, env) {
+  try {
+    return await routeApi(request, env);
+  } catch (e) {
+    if (e instanceof HttpError) return error(e.status, e.message);
+    if (e instanceof ValidationError) return error(e.status || 400, e.message);
+    console.error('Unhandled API error', e);
+    return error(500, 'Something went wrong on our side');
+  }
+}
+
+async function serveApp(request, env, base) {
+  const url = new URL(request.url);
+  if (url.pathname === '/api' || url.pathname.startsWith('/api/')) return handleApi(request, env);
+  const res = await env.ASSETS.fetch(request);
+  if (!base) return res;
+  const location = res.headers.get('Location');
+  if (res.status >= 300 && res.status < 400 && location && location.startsWith('/')) {
+    const headers = new Headers(res.headers);
+    headers.set('Location', `${base}${location}`);
+    return new Response(null, { status: res.status, headers });
+  }
+  const type = res.headers.get('Content-Type') || '';
+  if (!type.includes('text/html')) return res;
+  return new HTMLRewriter()
+    .on('base[href]', { element(el) { el.setAttribute('href', `${base}/`); } })
+    .transform(res);
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
-      try {
-        return await routeApi(request, env);
-      } catch (e) {
-        if (e instanceof HttpError) return error(e.status, e.message);
-        if (e instanceof ValidationError) return error(e.status || 400, e.message);
-        console.error('Unhandled API error', e);
-        return error(500, 'Something went wrong on our side');
-      }
+    const base = basePath(env);
+    if (!base) return serveApp(request, env, '');
+
+    if (url.pathname === base) {
+      return Response.redirect(`${url.origin}${base}/${url.search}`, 301);
     }
-    return env.ASSETS.fetch(request);
+    if (url.pathname.startsWith(`${base}/`)) {
+      const inner = new URL(request.url);
+      inner.pathname = url.pathname.slice(base.length);
+      return serveApp(new Request(inner, request), env, base);
+    }
+    // Root mode for the Worker's own hostnames; anything else on a shared domain
+    // that is outside the prefix belongs to the site behind it.
+    const own = url.hostname.endsWith('.workers.dev') || url.hostname === 'localhost' || url.hostname === '127.0.0.1';
+    return own ? serveApp(request, env, '') : fetch(request);
   },
 
   async scheduled(_event, env, ctx) {

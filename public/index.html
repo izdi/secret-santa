@@ -2,13 +2,14 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <base href="./">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <meta name="theme-color" content="#162544">
   <meta name="referrer" content="no-referrer">
   <title>Secret Santa</title>
   <meta name="description" content="Draw names for your Secret Santa in seconds. No accounts, no email - just a link to share with friends, family or your team.">
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -17,7 +18,7 @@
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css"
         integrity="sha384-XGjxtQfXaH2tnPFa9x+ruJTuLE3Aa6LhHSWRr1XeTyhezb4abCG4ccI5AkVDxqC+" crossorigin="anonymous">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cabin+Sketch:wght@400;700&family=Neucha&display=swap">
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <!-- Winter night background (own CSS/SVG art) -->
@@ -43,16 +44,16 @@
          The text links and the About button only appear from md up. -->
     <nav class="navbar navbar-light site-nav" aria-label="Main">
       <div class="container d-flex align-items-center justify-content-between gap-2">
-        <a class="navbar-brand site-brand me-0" href="/">
+        <a class="navbar-brand site-brand me-0" href="./">
           <i class="bi bi-gift-fill me-1" aria-hidden="true"></i>Secret Santa
         </a>
         <ul class="navbar-nav d-none d-md-flex flex-row gap-3 me-auto ms-3">
-          <li class="nav-item"><a class="nav-link" href="/">Home</a></li>
-          <li class="nav-item"><a class="nav-link" href="/about">How it works</a></li>
+          <li class="nav-item"><a class="nav-link" href="./">Home</a></li>
+          <li class="nav-item"><a class="nav-link" href="about">How it works</a></li>
         </ul>
         <div class="d-flex gap-2">
-          <a class="btn btn-outline-success d-none d-md-inline-block" href="/about">About</a>
-          <a class="btn btn-primary" href="/#create"><i class="bi bi-plus-lg me-1" aria-hidden="true"></i>Create a group</a>
+          <a class="btn btn-outline-success d-none d-md-inline-block" href="about">About</a>
+          <a class="btn btn-primary" href="./#create"><i class="bi bi-plus-lg me-1" aria-hidden="true"></i>Create a group</a>
         </div>
       </div>
     </nav>
@@ -68,7 +69,7 @@
         Secret Santa draw for friends, families and teams.
       </p>
       <p class="mb-0 small">
-        <a href="/about">How it works &amp; privacy</a>
+        <a href="about">How it works &amp; privacy</a>
         <span class="mx-2" aria-hidden="true">&middot;</span>
         <span id="footer-repo"></span>Runs on Cloudflare Workers + D1
       </p>
@@ -79,8 +80,8 @@
 
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"
           integrity="sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz" crossorigin="anonymous"></script>
-  <script src="/garland.js" defer></script>
-  <script src="/snow.js" defer></script>
-  <script type="module" src="/app.js"></script>
+  <script src="garland.js" defer></script>
+  <script src="snow.js" defer></script>
+  <script type="module" src="app.js"></script>
 </body>
 </html>

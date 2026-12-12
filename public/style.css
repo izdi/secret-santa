@@ -24,7 +24,10 @@
   --bs-link-hover-color-rgb: 27, 92, 53;
 }
 
-html { scroll-behavior: smooth; }
+/* Larger base type so everyone can read it: 17px on phones, 18px from tablets up.
+   Everything else is rem-based, so the whole UI scales with it. */
+html { scroll-behavior: smooth; font-size: 106.25%; }
+@media (min-width: 768px) { html { font-size: 112.5%; } }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
 
 body {
