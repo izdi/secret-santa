@@ -17,6 +17,7 @@ import {
   nameKey,
   optionalDate,
   optionalEmail,
+  requiredEmail,
   optionalFutureDate,
   optionalText,
   readJsonBody,
@@ -162,7 +163,9 @@ async function createGroup(request, env, ctx) {
   const budget = singleLine(body.budget, 'Budget', LIMITS.budget);
   const exchangeDate = optionalDate(body.exchangeDate, 'Exchange date');
   const description = optionalText(body.description, 'Description', LIMITS.description);
-  const organizerEmail = optionalEmail(body.organizerEmail, 'Your email');
+  const organizerEmail = mail.emailEnabled(env)
+    ? requiredEmail(body.organizerEmail, 'Your email', 'Please add your email so we can send you the organizer link')
+    : optionalEmail(body.organizerEmail, 'Your email');
   const drawAt = optionalFutureDate(body.drawDate, 'Draw date');
 
   const adminToken = randomToken();
@@ -215,7 +218,9 @@ async function joinGroup(request, env, group, ctx) {
   const body = await readJsonBody(request);
   const name = singleLine(body.name, 'Name', LIMITS.participantName, true);
   const wishlist = optionalText(body.wishlist, 'Wishlist', LIMITS.wishlist);
-  const email = optionalEmail(body.email, 'Email');
+  const email = mail.emailEnabled(env)
+    ? requiredEmail(body.email, 'Email', 'Please add your email so we can tell you who you got')
+    : optionalEmail(body.email, 'Email');
   const key = nameKey(name);
 
   const count = await db.countParticipants(env.DB, group.id);
@@ -283,7 +288,11 @@ async function patchGroup(request, env, group) {
   if ('description' in body) {
     fields.description = optionalText(body.description, 'Description', LIMITS.description);
   }
-  if ('organizerEmail' in body) fields.organizer_email = optionalEmail(body.organizerEmail, 'Your email');
+  if ('organizerEmail' in body) {
+    fields.organizer_email = mail.emailEnabled(env)
+      ? requiredEmail(body.organizerEmail, 'Your email', 'Your email cannot be empty')
+      : optionalEmail(body.organizerEmail, 'Your email');
+  }
   if ('drawDate' in body) {
     if (group.status !== 'open') throw new HttpError(409, 'Names are already drawn; reset the draw to schedule a new one');
     fields.draw_at = optionalFutureDate(body.drawDate, 'Draw date');
@@ -407,7 +416,11 @@ async function patchMe(request, env, group, p) {
   const body = await readJsonBody(request);
   const fields = {};
   if ('wishlist' in body) fields.wishlist = optionalText(body.wishlist, 'Wishlist', LIMITS.wishlist);
-  if ('email' in body) fields.email = optionalEmail(body.email, 'Email');
+  if ('email' in body) {
+    fields.email = mail.emailEnabled(env)
+      ? requiredEmail(body.email, 'Email', 'Your email cannot be empty')
+      : optionalEmail(body.email, 'Email');
+  }
   if ('name' in body) {
     const name = singleLine(body.name, 'Name', LIMITS.participantName, true);
     const key = nameKey(name);

@@ -7,6 +7,7 @@ import {
   nameKey,
   optionalEmail,
   optionalFutureDate,
+  requiredEmail,
   singleLine,
   todayUtc,
 } from '../src/validate.js';
@@ -87,4 +88,12 @@ test('optionalFutureDate accepts today or later (UTC) and rejects the past', () 
   // default `today` is the real UTC date
   assert.equal(optionalFutureDate(todayUtc()), todayUtc());
   assert.throws(() => optionalFutureDate('2000-01-01'), /cannot be in the past/);
+});
+
+test('requiredEmail rejects missing values and keeps optionalEmail rules', () => {
+  assert.equal(requiredEmail('  Ana@Example.TEST '), 'ana@example.test');
+  for (const v of [undefined, null, '', '   ']) {
+    assert.throws(() => requiredEmail(v, 'Email', 'Please add your email'), (e) => e.status === 400 && /Please add your email/.test(e.message));
+  }
+  assert.throws(() => requiredEmail('not-an-email'), /does not look like an email/);
 });

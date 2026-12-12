@@ -177,3 +177,6 @@ Tokens stay hashed. The personal token is only known in plaintext at join time (
 ### Config and docs
 - wrangler.jsonc: `send_email` binding, `vars.EMAIL_FROM`, `vars.PUBLIC_URL`, cron hourly. README: Email Sending needs the Workers Paid plan to email arbitrary addresses, and the sender domain onboarded under Compute > Email Service > Email Sending > Onboard Domain (Cloudflare adds the `cf-bounce` DNS records). Without the binding the app simply hides the email fields.
 - Tests: validate.test.js gets cases for `optionalEmail` and `optionalFutureDate`; a unit test for the email templates (escaping, links).
+
+### Update: email required
+Once Email Sending works for any recipient, email is **required** when `emailEnabled`: `POST /api/groups` needs `organizerEmail` (400 "Please add your email so we can send you the organizer link"), `POST participants` needs `email` (400 "Please add your email so we can tell you who you got"); `PATCH /me` and `PATCH /groups/:id` refuse clearing an existing address. People who joined before keep working without one. With email disabled everything stays optional and hidden.

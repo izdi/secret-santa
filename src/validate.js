@@ -173,6 +173,13 @@ export function optionalEmail(value, label = 'Email') {
   return email;
 }
 
+/** Like optionalEmail, but a missing or empty value is an error (with `message`). */
+export function requiredEmail(value, label = 'Email', message = `${label} is required`) {
+  const email = optionalEmail(value, label);
+  if (!email) throw new ValidationError(message);
+  return email;
+}
+
 export function isGroupId(value) {
   return typeof value === 'string' && GROUP_ID_RE.test(value);
 }

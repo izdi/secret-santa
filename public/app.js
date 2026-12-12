@@ -393,12 +393,12 @@ function metaRow(iconName, label, value, separator = ': ') {
 }
 
 /** Optional email input with a one-line hint underneath. Font size stays >= 16px via .form-control. */
-function emailField({ id, label, value = '', hint, autocomplete = 'email' }) {
-  const input = h('input', { type: 'email', class: 'form-control', id, maxlength: 254, autocomplete, inputmode: 'email', autocapitalize: 'off', spellcheck: 'false', placeholder: 'name@example.com', 'aria-describedby': `${id}Hint` });
+function emailField({ id, label, value = '', hint, autocomplete = 'email', required = false }) {
+  const input = h('input', { type: 'email', class: 'form-control', id, maxlength: 254, autocomplete, inputmode: 'email', autocapitalize: 'off', spellcheck: 'false', placeholder: 'name@example.com', required: required || null, 'aria-describedby': `${id}Hint` });
   input.value = value || '';
   return {
     el: h('div', { class: 'mb-3' },
-      h('label', { class: 'form-label fw-bold', for: id, text: label }),
+      h('label', { class: 'form-label fw-bold', for: id }, `${label} `, required ? h('span', { class: 'text-danger', 'aria-hidden': 'true' }, '*') : null),
       input,
       h('div', { class: 'form-text', id: `${id}Hint`, text: hint })),
     input,
@@ -631,11 +631,13 @@ function groupDetailsFields(group = {}, { open = false, flat = false } = {}) {
     drawDate,
     h('div', { class: 'form-text', id: 'groupDrawDateHint', text: drawn ? 'Names are already drawn.' : 'Leave empty to press the button yourself.' }));
 
-  // Organizer email: only when the server can send mail.
+  // Organizer email: required whenever the server can send mail (it is how the
+  // organizer gets their link back), so it sits next to the group name.
   const withEmail = emailOn(group);
   const email = withEmail ? emailField({
     id: 'groupEmail',
-    label: 'Your email (optional)',
+    label: 'Your email',
+    required: true,
     value: group.organizerEmail || '',
     hint: flat ? "We'll tell you when names are drawn." : "We'll send you the organizer link and tell you when names are drawn.",
   }) : null;
@@ -645,14 +647,14 @@ function groupDetailsFields(group = {}, { open = false, flat = false } = {}) {
       h('div', { class: 'col-sm-6 mb-3' }, h('label', { class: 'form-label fw-bold', for: 'groupBudget', text: 'Budget (optional)' }), budget),
       h('div', { class: 'col-sm-6 mb-3' }, h('label', { class: 'form-label fw-bold', for: 'groupDate', text: 'Exchange date (optional)' }), date)),
     drawField,
-    email ? email.el : null,
     desc.el,
   ];
   const el = h('div', null,
     h('div', { class: 'mb-3' }, h('label', { class: 'form-label fw-bold', for: 'groupName' }, 'Group name ', h('span', { class: 'text-danger', 'aria-hidden': 'true' }, '*')), name),
+    email ? email.el : null,
     // flat: fields rendered directly (edit form); otherwise behind a collapsed "Add details" disclosure
     flat ? detailFields : h('details', { class: 'field-disclosure mb-3', open: open || null },
-      h('summary', null, icon('plus-circle', 'me-1'), withEmail ? 'Add details (budget, dates, email, rules)' : 'Add details (budget, dates, rules)'),
+      h('summary', null, icon('plus-circle', 'me-1'), 'Add details (budget, dates, rules)'),
       h('div', { class: 'mt-2' }, detailFields)));
   const values = () => {
     const out = {
@@ -663,10 +665,10 @@ function groupDetailsFields(group = {}, { open = false, flat = false } = {}) {
     };
     // drawDate is left out once drawn (the server would refuse the change).
     if (!drawn) out.drawDate = drawDate.value || null;
-    if (email) out.organizerEmail = email.value() || null;
+    if (email && (email.value() || group.organizerEmail)) out.organizerEmail = email.value() || null;
     return out;
   };
-  return { el, values, name, email: email ? email.input : null };
+  return { el, values, name, email: email ? email.input : null, needsEmail: Boolean(email) };
 }
 
 function createGroupSection({ onCreated } = {}) {
@@ -685,6 +687,7 @@ function createGroupSection({ onCreated } = {}) {
     e.preventDefault();
     const body = fields.values();
     if (!body.name) { fields.name.focus(); toast('Please give your group a name.', 'error'); return; }
+    if (fields.needsEmail && !body.organizerEmail) { fields.email.focus(); toast('Please add your email so we can send you the organizer link.', 'error'); return; }
     // Optional fields are simply left out of the create request.
     if (!body.drawDate) delete body.drawDate;
     if (!body.organizerEmail) delete body.organizerEmail;
@@ -827,7 +830,7 @@ async function joinView({ id }) {
 function joinForm(group, onJoined) {
   const nameInput = h('input', { type: 'text', class: 'form-control', id: 'joinName', required: true, maxlength: NAME_MAX, autocomplete: 'name', placeholder: 'Your name as others know you' });
   const wish = textareaWithCounter({ id: 'joinWish', label: 'Wishlist (optional)', max: WISHLIST_MAX, rows: 4, placeholder: 'Ideas for your Secret Santa: sizes, favourite things, things to avoid…' });
-  const email = emailOn(group) ? emailField({ id: 'joinEmail', label: 'Email (optional)', hint: 'Get your link and the draw result by email.' }) : null;
+  const email = emailOn(group) ? emailField({ id: 'joinEmail', label: 'Your email', required: true, hint: "We'll email you your link now and tell you who you got after the draw." }) : null;
   const submit = h('button', { type: 'submit', class: 'btn btn-primary btn-lg w-100' }, icon('person-plus', 'me-1'), 'Join');
   const form = h('form', { novalidate: true },
     h('div', { class: 'mb-3' }, h('label', { class: 'form-label fw-bold', for: 'joinName' }, 'Your name ', h('span', { class: 'text-danger', 'aria-hidden': 'true' }, '*')), nameInput),
@@ -842,6 +845,7 @@ function joinForm(group, onJoined) {
     e.preventDefault();
     const name = nameInput.value.trim();
     if (!name) { nameInput.focus(); toast('Please enter your name.', 'error'); return; }
+    if (email && !email.value()) { email.input.focus(); toast('Please add your email so we can tell you who you got.', 'error'); return; }
     setBusy(submit, true, 'Joining…');
     try {
       const body = { name, wishlist: wish.textarea.value.trim() || undefined };
@@ -1011,9 +1015,10 @@ function wishlistEditor(group, me, token) {
   // Email (when the server can send mail) is saved together with the wishlist.
   const email = emailOn(group) ? emailField({
     id: 'myEmail',
-    label: 'My email (optional)',
+    label: 'My email',
+    required: true,
     value: me.email || '',
-    hint: group.status === 'drawn' ? 'Names are already drawn, so no more emails are coming for this round.' : "We'll email you your envelope link when names are drawn. Only you can see this.",
+    hint: group.status === 'drawn' ? 'Names are already drawn, so no more emails are coming for this round.' : (me.email ? "We'll email you your envelope link when names are drawn. Only you can see this." : 'Add your email so we can send you your envelope link when names are drawn.'),
   }) : null;
   const save = h('button', { type: 'submit', class: 'btn btn-success w-100' }, icon('save', 'me-1'), email ? 'Save' : 'Save wishlist');
   const form = h('form', { novalidate: true }, wish.el, email ? email.el : null, save);
@@ -1022,7 +1027,7 @@ function wishlistEditor(group, me, token) {
     setBusy(save, true, 'Saving…');
     try {
       const body = { wishlist: wish.textarea.value.trim() };
-      if (email) body.email = email.value() || null;
+      if (email && (email.value() || me.email)) body.email = email.value() || null;
       const data = await api.patchMe(group.id, token, body);
       if (data && data.me) {
         wish.textarea.value = data.me.wishlist || '';

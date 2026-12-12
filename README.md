@@ -26,9 +26,10 @@ persistence.
 - **Anonymous notes.** Santa and giftee can exchange messages without knowing
   who the other is.
 - **Reset / delete.** Organizer can redo the draw or remove the group entirely.
-- **Optional email.** Leave an address and get your personal link and the draw
-  result by email; the organizer can schedule the draw for a day instead of
-  pressing the button. Works without email too.
+- **Email notifications.** Everyone leaves an address and gets their personal
+  link right away and their envelope link after the draw; the organizer can
+  schedule the draw for a day instead of pressing the button. When email sending
+  is not configured, the email fields disappear and the app works link-only.
 - **Mobile first.** One primary action per screen, 44px touch targets, inline
   confirmations, native share sheet for links.
 
@@ -84,7 +85,7 @@ no account-specific values are committed.
 
 ## Email notifications
 
-Email is optional and uses [Cloudflare Email Sending](https://developers.cloudflare.com/email-service/email-sending/)
+When configured, email is required for the organizer and for participants (it is how they get their links back), and it uses [Cloudflare Email Sending](https://developers.cloudflare.com/email-service/email-sending/)
 (the `send_email` binding `EMAIL` in `wrangler.jsonc`, plus `vars.EMAIL_FROM`
 and `vars.PUBLIC_URL`). When enabled, people who leave an address get their
 personal link right after joining and a fresh link when names are drawn; the
@@ -95,7 +96,8 @@ exclusions that make the draw impossible switch the group back to manual and
 tell the organizer.
 
 To turn it on: Email Sending needs the Workers Paid plan to send to arbitrary
-addresses, and the sender domain of `EMAIL_FROM` must be onboarded under
+addresses, and the sender domain of `EMAIL_FROM` must be onboarded, either with
+`npx wrangler email sending enable <domain>` or under
 **Compute > Email Service > Email Sending > Onboard Domain** (Cloudflare adds
 the `cf-bounce` DNS records). Without the binding (or the vars) the API reports
 `emailEnabled: false` and the app simply hides the email fields. Locally,
@@ -109,8 +111,8 @@ style guide.
 ## Privacy
 
 Only what you type is stored: group name, budget, date, description,
-participant names, wishlists and notes, plus an email address if you choose to
-leave one (used only for the link and draw emails). Tokens are stored hashed.
+participant names, wishlists and notes, plus email addresses (used only for the
+link and draw emails). Tokens are stored hashed.
 No analytics, no third-party calls at runtime besides the CDN for CSS/fonts.
 Deleting a group removes everything; groups are purged automatically about 90
 days after the exchange date.
