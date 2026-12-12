@@ -1,0 +1,18 @@
+{
+  "name": "secret-santa",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Secret Santa draw for friends, families and teams. Cloudflare Workers + D1.",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply secret-santa --local",
+    "db:migrate:remote": "wrangler d1 migrations apply secret-santa --remote",
+    "test": "node --test \"test/**/*.test.js\""
+  },
+  "devDependencies": {
+    "wrangler": "^4.114.0"
+  },
+  "license": "MIT"
+}

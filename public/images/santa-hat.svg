@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160" role="img" aria-label="Santa hat">
+  <g stroke="#333" stroke-width="3" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M36 112 C 30 70, 60 30, 104 22 C 118 20, 128 28, 134 44 C 120 40, 104 48, 102 62 C 100 80, 118 92, 126 108 Z" fill="#b8242e"/>
+    <path d="M28 108 C 50 100, 100 100, 132 108 C 136 118, 134 126, 130 130 C 96 122, 60 122, 30 130 C 24 124, 24 114, 28 108 Z" fill="#fff"/>
+    <circle cx="136" cy="44" r="12" fill="#fff"/>
+    <path d="M60 60 C 70 50, 84 44, 98 42" stroke="#f08a92" stroke-width="2.5" fill="none"/>
+  </g>
+</svg>

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- hand-drawn looking gift box -->
+  <g stroke="#333" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M9 27 C 10 25, 54 26, 55 27 L 54 57 C 53 59, 11 58, 10 57 Z" fill="#b8242e"/>
+    <path d="M6 18 C 8 16, 57 17, 58 18 L 57 29 C 55 30, 9 30, 7 29 Z" fill="#c9323c"/>
+    <path d="M26 18 C 27 22, 27 50, 26 57 L 38 57 C 37 50, 37 22, 38 18 Z" fill="#e6a825"/>
+    <path d="M32 17 C 24 10, 16 6, 14 11 C 12 16, 24 18, 32 17 C 40 18, 52 16, 50 11 C 48 6, 40 10, 32 17 Z" fill="#e6a825"/>
+    <path d="M32 17 C 29 20, 28 23, 32 25 C 36 23, 35 20, 32 17 Z" fill="#d9a441"/>
+  </g>
+  <path d="M14 34 c 2 1, 4 3, 5 5" stroke="#fff" stroke-width="2" stroke-linecap="round" opacity=".6" fill="none"/>
+</svg>

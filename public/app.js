@@ -1,0 +1,1449 @@
+/* Secret Santa - single page app.
+   Sections: utils / DOM helper, API client, local storage, UI components,
+   router, views (home, join, participant, admin, about, not found).
+   Security: user content is only ever rendered through textContent
+   (the h() helper); innerHTML is never used. Tokens live only in the
+   URL path and in the Authorization header. */
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+const STORE_KEY = 'ss:groups';
+const OPENED_KEY = 'ss:opened';
+const NOTES_POLL_MS = 20000;
+const ADMIN_POLL_MS = 30000;
+const WISHLIST_MAX = 1000;
+const NOTE_MAX = 500;
+const NOTE_THREAD_MAX = 50;
+const NAME_MAX = 40;
+const GROUP_NAME_MAX = 80;
+const REPO_URL = ''; // optional: public repository link shown in the footer
+
+// ---------------------------------------------------------------------------
+// DOM helper
+// ---------------------------------------------------------------------------
+function h(tag, props, ...children) {
+  const el = document.createElement(tag);
+  if (props) {
+    for (const [key, value] of Object.entries(props)) {
+      if (value === null || value === undefined || value === false) continue;
+      if (key === 'class') el.className = value;
+      else if (key === 'text') el.textContent = String(value);
+      else if (key === 'dataset') Object.assign(el.dataset, value);
+      else if (key === 'style' && typeof value === 'object') Object.assign(el.style, value);
+      else if (key.startsWith('on') && typeof value === 'function') el.addEventListener(key.slice(2).toLowerCase(), value);
+      else if (value === true) el.setAttribute(key, '');
+      else el.setAttribute(key, String(value));
+    }
+  }
+  appendChildren(el, children);
+  return el;
+}
+
+function appendChildren(el, children) {
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false) continue;
+    el.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+}
+
+function icon(name, extra = '') {
+  return h('i', { class: `bi bi-${name}${extra ? ' ' + extra : ''}`, 'aria-hidden': 'true' });
+}
+
+function clear(el) {
+  el.replaceChildren();
+}
+
+// ---------------------------------------------------------------------------
+// API client (strictly follows docs/SPEC.md)
+// ---------------------------------------------------------------------------
+class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+async function request(method, path, { body, token } = {}) {
+  const headers = { Accept: 'application/json' };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (token) headers.Authorization = `Bearer ${token}`;
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      cache: 'no-store',
+    });
+  } catch {
+    throw new ApiError(0, 'Network error. Please check your connection and try again.');
+  }
+  if (res.status === 204) return null;
+  let data = null;
+  const text = await res.text();
+  if (text) {
+    try { data = JSON.parse(text); } catch { data = null; }
+  }
+  if (!res.ok) {
+    const msg = data && typeof data.error === 'string' ? data.error : `Request failed (${res.status})`;
+    throw new ApiError(res.status, msg);
+  }
+  return data;
+}
+
+const enc = encodeURIComponent;
+
+const api = {
+  createGroup: (body) => request('POST', '/api/groups', { body }),
+  getGroup: (id) => request('GET', `/api/groups/${enc(id)}`),
+  join: (id, body) => request('POST', `/api/groups/${enc(id)}/participants`, { body }),
+  // admin
+  getAdmin: (id, token) => request('GET', `/api/groups/${enc(id)}/admin`, { token }),
+  patchGroup: (id, token, body) => request('PATCH', `/api/groups/${enc(id)}`, { token, body }),
+  removeParticipant: (id, token, pid) => request('DELETE', `/api/groups/${enc(id)}/participants/${enc(pid)}`, { token }),
+  setExclusions: (id, token, exclusions) => request('PUT', `/api/groups/${enc(id)}/exclusions`, { token, body: { exclusions } }),
+  draw: (id, token) => request('POST', `/api/groups/${enc(id)}/draw`, { token }),
+  reset: (id, token) => request('POST', `/api/groups/${enc(id)}/reset`, { token }),
+  deleteGroup: (id, token) => request('DELETE', `/api/groups/${enc(id)}`, { token }),
+  // participant
+  getMe: (id, token) => request('GET', `/api/groups/${enc(id)}/me`, { token }),
+  patchMe: (id, token, body) => request('PATCH', `/api/groups/${enc(id)}/me`, { token, body }),
+  getMessages: (id, token) => request('GET', `/api/groups/${enc(id)}/me/messages`, { token }),
+  sendMessage: (id, token, thread, body) => request('POST', `/api/groups/${enc(id)}/me/messages`, { token, body: { thread, body } }),
+};
+
+// ---------------------------------------------------------------------------
+// Local storage: ss:groups = [{groupId, name, role:'admin'|'participant', token}]
+// ---------------------------------------------------------------------------
+function loadGroups() {
+  try {
+    const list = JSON.parse(localStorage.getItem(STORE_KEY) || '[]');
+    if (!Array.isArray(list)) return [];
+    return list.filter((g) => g && typeof g.groupId === 'string' && typeof g.token === 'string'
+      && (g.role === 'admin' || g.role === 'participant'));
+  } catch {
+    return [];
+  }
+}
+
+function saveGroups(list) {
+  try { localStorage.setItem(STORE_KEY, JSON.stringify(list)); } catch { /* storage unavailable */ }
+}
+
+// One organizer entry per group; several participant entries per group are
+// allowed (shared device), de-duplicated by token.
+function rememberGroup(entry) {
+  const list = loadGroups().filter((g) => !(g.groupId === entry.groupId && g.role === entry.role
+    && (entry.role === 'admin' || g.token === entry.token)));
+  list.unshift({ groupId: entry.groupId, name: String(entry.name || ''), role: entry.role, token: entry.token, participantName: entry.participantName || undefined });
+  saveGroups(list.slice(0, 50));
+}
+
+/** Without `token`, forgets every entry of that role for the group. */
+function forgetGroup(groupId, role, token) {
+  saveGroups(loadGroups().filter((g) => !(g.groupId === groupId && g.role === role && (!token || g.token === token))));
+}
+
+function findGroup(groupId, role) {
+  return loadGroups().find((g) => g.groupId === groupId && g.role === role) || null;
+}
+
+function updateGroupName(groupId, name) {
+  const list = loadGroups();
+  let changed = false;
+  for (const g of list) if (g.groupId === groupId && g.name !== name) { g.name = name; changed = true; }
+  if (changed) saveGroups(list);
+}
+
+// "Envelope opened" flag, keyed per group AND participant so two people
+// sharing a browser each get their own reveal, AND per draw (drawnAt) so a
+// reset + re-draw always starts with a sealed envelope.
+function openedKey(groupId, participantId, drawnAt) {
+  return `${groupId}:${participantId}:${drawnAt || ''}`;
+}
+function wasOpened(key) {
+  try { return (JSON.parse(localStorage.getItem(OPENED_KEY) || '[]') || []).includes(key); } catch { return false; }
+}
+function markOpened(key, opened) {
+  try {
+    let list = JSON.parse(localStorage.getItem(OPENED_KEY) || '[]');
+    if (!Array.isArray(list)) list = [];
+    list = list.filter((id) => id !== key);
+    if (opened) list.push(key);
+    localStorage.setItem(OPENED_KEY, JSON.stringify(list.slice(-50)));
+  } catch { /* ignore */ }
+}
+
+// ---------------------------------------------------------------------------
+// UI components
+// ---------------------------------------------------------------------------
+function toast(message, type = 'success') {
+  const container = document.getElementById('toasts');
+  const iconName = type === 'error' ? 'exclamation-octagon-fill' : 'check-circle-fill';
+  const el = h('div', { class: `toast ss-toast ss-toast--${type}`, role: type === 'error' ? 'alert' : 'status', 'aria-live': type === 'error' ? 'assertive' : 'polite', 'aria-atomic': 'true' },
+    h('div', { class: 'd-flex' },
+      h('div', { class: 'toast-body' }, icon(iconName), h('span', { text: message })),
+      h('button', { type: 'button', class: 'btn-close me-2 m-auto', 'data-bs-dismiss': 'toast', 'aria-label': 'Close' }),
+    ));
+  container.append(el);
+  if (window.bootstrap && window.bootstrap.Toast) {
+    const t = new window.bootstrap.Toast(el, { delay: type === 'error' ? 6000 : 3500 });
+    el.addEventListener('hidden.bs.toast', () => el.remove());
+    t.show();
+  } else {
+    el.classList.add('show');
+    setTimeout(() => el.remove(), 4000);
+  }
+}
+
+/**
+ * Inline confirmation: the clicked button is swapped in place for a small
+ * question block ("Really draw? Yes / Cancel"). No modal, no window.confirm,
+ * works without Bootstrap JS. Resolves to true/false and puts the button back.
+ */
+function inlineConfirm(trigger, { question, detail = '', confirmText = 'Yes', danger = false, requireText = null }) {
+  return new Promise((resolve) => {
+    let input = null;
+    const yes = h('button', { type: 'button', class: `btn ${danger ? 'btn-danger' : 'btn-primary'}` }, confirmText);
+    const no = h('button', { type: 'button', class: 'btn btn-outline-secondary' }, 'Cancel');
+    const box = h('div', { class: `inline-confirm${danger ? ' inline-confirm--danger' : ''}`, role: 'group', 'aria-label': question },
+      h('p', { class: `fw-bold ${detail ? 'mb-1' : 'mb-2'}`, text: question }),
+      detail ? h('p', { class: 'small mb-2', text: detail }) : null);
+    if (requireText) {
+      yes.disabled = true;
+      input = h('input', { type: 'text', class: 'form-control mb-2', 'aria-label': `Type ${requireText} to confirm`, autocomplete: 'off', autocapitalize: 'characters', placeholder: `Type ${requireText} to confirm` });
+      input.addEventListener('input', () => { yes.disabled = input.value.trim() !== requireText; });
+      box.append(input);
+    }
+    box.append(h('div', { class: 'd-flex flex-wrap gap-2' }, yes, no));
+    let done = false;
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      box.replaceWith(trigger);
+      if (!result) trigger.focus();
+      resolve(result);
+    };
+    yes.addEventListener('click', () => finish(true));
+    no.addEventListener('click', () => finish(false));
+    box.addEventListener('keydown', (e) => { if (e.key === 'Escape') finish(false); });
+    trigger.replaceWith(box);
+    (input || yes).focus();
+  });
+}
+
+/** Native share sheet when available, clipboard otherwise. */
+async function shareLink(url, { title, text, copiedMessage = 'Link copied' } = {}) {
+  if (navigator.share) {
+    try {
+      await navigator.share({ title, text, url });
+      return true;
+    } catch (err) {
+      if (err && err.name === 'AbortError') return false; // user closed the sheet
+    }
+  }
+  const ok = await copyText(url);
+  toast(ok ? copiedMessage : 'Could not copy automatically. Use the link field and copy it by hand.', ok ? 'success' : 'error');
+  return ok;
+}
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch { /* fall through */ }
+  try {
+    const ta = h('textarea', { 'aria-hidden': 'true', style: { position: 'fixed', opacity: '0', top: '0', left: '0' } });
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+/** The link as small selectable text. Tapping/clicking any .link-text copies it (see the delegate below). */
+function linkText(url, label = 'Link') {
+  return h('p', { class: 'link-text', tabindex: '0', title: 'Tap to copy', 'aria-label': `${label}: ${url}. Tap to copy.`, text: url });
+}
+
+async function copyLinkText(el) {
+  const ok = await copyText(el.textContent.trim());
+  toast(ok ? 'Link copied' : 'Could not copy automatically. Select the link and copy it by hand.', ok ? 'success' : 'error');
+}
+document.addEventListener('click', (e) => {
+  const el = e.target.closest('.link-text');
+  if (el) copyLinkText(el);
+});
+document.addEventListener('keydown', (e) => {
+  if ((e.key === 'Enter' || e.key === ' ') && e.target instanceof Element && e.target.classList.contains('link-text')) {
+    e.preventDefault();
+    copyLinkText(e.target);
+  }
+});
+
+function pill(text, variant = '') {
+  return h('span', { class: `calendar-door__day${variant ? ' calendar-door__day--' + variant : ''}`, text });
+}
+
+function statusPill(status) {
+  if (status === 'drawn') return pill('Drawn', 'gold');
+  return pill('Open', 'red');
+}
+
+function door(variant, ...children) {
+  const classes = ['calendar-door'];
+  for (const v of String(variant || '').split(' ').filter(Boolean)) classes.push(`calendar-door--${v}`);
+  return h('div', { class: classes.join(' ') }, children);
+}
+
+function panel(...children) {
+  return h('section', { class: 'page-panel' }, children);
+}
+
+function spinner(label = 'Loading…') {
+  return h('div', { class: 'spinner-wrap', role: 'status' },
+    h('div', { class: 'spinner-border text-light', 'aria-hidden': 'true' }),
+    h('div', { class: 'mt-2', text: label }));
+}
+
+function alertBox(type, ...children) {
+  return h('div', { class: `alert alert-${type}`, role: type === 'danger' ? 'alert' : 'status' }, children);
+}
+
+function errorPanel(title, message, { backHome = true } = {}) {
+  return panel(
+    h('h1', { text: title }),
+    h('p', { class: 'lead', text: message }),
+    backHome ? h('a', { class: 'btn btn-primary', href: '/' }, icon('house', 'me-1'), 'Back to home') : null,
+  );
+}
+
+function formatDate(iso) {
+  if (!iso) return '';
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (!m) return iso;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString(undefined, { weekday: 'short', year: 'numeric', month: 'long', day: 'numeric' });
+}
+
+function formatDateTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+function groupMeta(group) {
+  const items = [];
+  if (group.budget) items.push(h('li', null, icon('cash-coin'), h('span', null, h('strong', null, 'Budget: '), h('span', { text: group.budget }))));
+  if (group.exchangeDate) items.push(h('li', null, icon('calendar-event'), h('span', null, h('strong', null, 'Exchange: '), h('span', { text: formatDate(group.exchangeDate) }))));
+  if (group.description) items.push(h('li', null, icon('card-text'), h('span', { class: 'wishlist-text border-0 p-0 bg-transparent', text: group.description })));
+  if (!items.length) return h('p', { class: 'muted-note mb-0', text: 'No budget or date set yet.' });
+  return h('ul', { class: 'meta-list' }, items);
+}
+
+function textareaWithCounter({ id, label, value = '', max, rows = 4, placeholder = '', required = false }) {
+  const ta = h('textarea', { class: 'form-control', id, rows, maxlength: max, placeholder, required: required || null });
+  ta.value = value;
+  const count = h('span', { class: 'char-count', text: `${ta.value.length} / ${max}` });
+  ta.addEventListener('input', () => { count.textContent = `${ta.value.length} / ${max}`; });
+  return {
+    el: h('div', { class: 'mb-3' },
+      h('div', { class: 'd-flex justify-content-between align-items-end' }, h('label', { class: 'form-label fw-bold', for: id, text: label }), count),
+      ta),
+    textarea: ta,
+    count,
+  };
+}
+
+const savedChildren = new WeakMap();
+function setBusy(button, busy, busyLabel) {
+  if (busy) {
+    if (!savedChildren.has(button)) savedChildren.set(button, Array.from(button.childNodes));
+    const label = busyLabel === undefined ? button.textContent.trim() : busyLabel;
+    button.disabled = true;
+    button.replaceChildren(h('span', { class: 'spinner-border spinner-border-sm' + (label ? ' me-2' : ''), 'aria-hidden': 'true' }), label);
+  } else {
+    button.disabled = false;
+    const saved = savedChildren.get(button);
+    if (saved) { button.replaceChildren(...saved); savedChildren.delete(button); }
+  }
+}
+
+function absoluteUrl(path) {
+  return `${location.origin}${path}`;
+}
+
+function wishlistBlock(text, emptyText) {
+  if (text && text.trim()) return h('pre', { class: 'wishlist-text', text });
+  return h('p', { class: 'muted-note mb-0', text: emptyText });
+}
+
+// ---------------------------------------------------------------------------
+// Router
+// ---------------------------------------------------------------------------
+const ID_RE = '([a-z0-9]{4,32})';
+const TOKEN_RE = '([A-Za-z0-9_-]{16,128})';
+const routes = [
+  { pattern: /^\/$/i, view: homeView, keys: [] },
+  { pattern: /^\/about\/?$/i, view: aboutView, keys: [] },
+  { pattern: new RegExp(`^/g/${ID_RE}/?$`, 'i'), view: joinView, keys: ['id'] },
+  { pattern: new RegExp(`^/g/${ID_RE}/p/${TOKEN_RE}/?$`), view: participantView, keys: ['id', 'token'] },
+  { pattern: new RegExp(`^/g/${ID_RE}/admin/${TOKEN_RE}/?$`), view: adminView, keys: ['id', 'token'] },
+];
+
+const appRoot = document.getElementById('app');
+let renderSeq = 0;
+let cleanups = [];
+
+function onCleanup(fn) {
+  cleanups.push(fn);
+}
+
+function runCleanups() {
+  const fns = cleanups;
+  cleanups = [];
+  notesCleanups = [];
+  for (const fn of fns) { try { fn(); } catch { /* ignore */ } }
+}
+
+function setTitle(part) {
+  document.title = part ? `${part} · Secret Santa` : 'Secret Santa';
+}
+
+async function render() {
+  const seq = ++renderSeq;
+  runCleanups();
+  const path = location.pathname.replace(/\/{2,}/g, '/');
+  let match = null;
+  for (const route of routes) {
+    const m = route.pattern.exec(path);
+    if (m) {
+      const params = {};
+      route.keys.forEach((k, i) => { params[k] = decodeURIComponent(m[i + 1]); });
+      match = { route, params };
+      break;
+    }
+  }
+  appRoot.replaceChildren(spinner());
+  setTitle('');
+  let el;
+  try {
+    el = match ? await match.route.view(match.params) : notFoundView();
+  } catch (err) {
+    console.error(err);
+    el = errorPanel('Something went wrong', err instanceof ApiError ? err.message : 'Unexpected error. Please try again.');
+  }
+  if (seq !== renderSeq) return; // a newer navigation happened meanwhile
+  appRoot.replaceChildren(el);
+  if (location.hash) {
+    jumpToHash(location.hash);
+  } else {
+    window.scrollTo(0, 0);
+  }
+}
+
+// "#create" is the navbar button: on the home page it just brings the group
+// name field into view and focuses it (no second "Create a group" screen).
+function jumpToHash(hash) {
+  const target = document.getElementById(hash.slice(1));
+  if (!target) return false;
+  target.scrollIntoView({ block: 'start' });
+  const field = target.matches('input, textarea') ? target : (hash === '#create' ? target.querySelector('#groupName') : null);
+  if (field) field.focus({ preventScroll: true });
+  return true;
+}
+
+function navigate(to, { replace = false } = {}) {
+  if (replace) history.replaceState({}, '', to);
+  else history.pushState({}, '', to);
+  render();
+}
+
+document.addEventListener('click', (e) => {
+  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  const a = e.target.closest('a[href]');
+  if (!a || a.target === '_blank' || a.hasAttribute('download') || a.getAttribute('rel') === 'external') return;
+  const url = new URL(a.href, location.href);
+  if (url.origin !== location.origin || url.pathname.startsWith('/api/')) return;
+  e.preventDefault();
+  const same = url.pathname === location.pathname && url.search === location.search;
+  if (same && url.hash) {
+    history.replaceState({}, '', url.pathname + url.search + url.hash);
+    // The target can be gone (e.g. the create form was replaced by the "Created"
+    // panel): rebuild the view so the button never silently does nothing.
+    if (!jumpToHash(url.hash)) render();
+    return;
+  }
+  if (same) { window.scrollTo(0, 0); return; }
+  navigate(url.pathname + url.search + url.hash);
+});
+
+window.addEventListener('popstate', render);
+
+// ---------------------------------------------------------------------------
+// View: Home
+// ---------------------------------------------------------------------------
+function homeView() {
+  setTitle('');
+  // Hero and create form are ONE panel: the only action on this screen is "Create group".
+  const myGroups = myGroupsSection();
+  const create = createGroupSection({ onCreated: myGroups.refresh });
+  const steps = panel(
+    h('h2', { class: 'mb-3' }, icon('stars', 'me-2'), 'How it works'),
+    h('div', { class: 'door-grid' },
+      door('hover', pill('Step 1', 'red'), h('div', { class: 'calendar-door__num mt-2' }, '1'),
+        h('h3', { class: 'calendar-door__title', text: 'Create a group' }),
+        h('p', { class: 'mb-0', text: 'Name it and you get a private organizer link.' })),
+      door('green hover', pill('Step 2'), h('div', { class: 'calendar-door__num mt-2' }, '2'),
+        h('h3', { class: 'calendar-door__title', text: 'Invite people' }),
+        h('p', { class: 'mb-0', text: 'Share the join link; everyone adds their own name and wishlist.' })),
+      door('hover', pill('Step 3', 'red'), h('div', { class: 'calendar-door__num mt-2' }, '3'),
+        h('h3', { class: 'calendar-door__title', text: 'Draw names' }),
+        h('p', { class: 'mb-0', text: 'Press Draw and each person opens their envelope.' }))));
+  return h('div', null, create, myGroups.el, steps);
+}
+
+// Returns { el, refresh }: `el` is an always-present host so the list can appear
+// (or refresh) after a group is created on this page without re-rendering it.
+function myGroupsSection() {
+  const host = h('div');
+  const list = h('div', { class: 'door-grid' });
+  const section = panel(h('h2', { class: 'mb-3' }, icon('bookmark-heart', 'me-2'), 'My groups'),
+    h('p', { class: 'text-muted small', text: 'Saved in this browser only. Clearing site data removes them - keep your links somewhere safe too.' }),
+    list);
+  const renderList = () => {
+    clear(list);
+    const current = loadGroups();
+    if (!current.length) { section.remove(); return; }
+    if (!section.isConnected) host.append(section);
+    for (const g of current) {
+      const href = g.role === 'admin' ? `/g/${enc(g.groupId)}/admin/${enc(g.token)}` : `/g/${enc(g.groupId)}/p/${enc(g.token)}`;
+      const forget = h('button', { type: 'button', class: 'btn btn-sm btn-outline-secondary btn-icon', 'aria-label': `Forget ${g.name || 'group'}`, title: 'Forget this group' }, icon('x-lg'));
+      forget.addEventListener('click', async () => {
+        const ok = await inlineConfirm(forget, { question: 'Forget this group?', detail: 'This only removes it from this browser. The link keeps working if you saved it elsewhere.', confirmText: 'Forget' });
+        if (ok) { forgetGroup(g.groupId, g.role, g.token); renderList(); }
+      });
+      list.append(door(g.role === 'admin' ? 'hover' : 'green hover',
+        h('div', { class: 'd-flex flex-wrap justify-content-between align-items-start gap-2' },
+          g.role === 'admin' ? pill('Organizer', 'red') : pill('Participant'), forget),
+        h('h3', { class: 'calendar-door__title', text: g.name || 'Secret Santa group' }),
+        g.participantName ? h('p', { class: 'small text-muted mb-2', text: `Joined as ${g.participantName}` }) : null,
+        h('a', { class: 'btn w-100 ' + (g.role === 'admin' ? 'btn-primary' : 'btn-success'), href }, icon('box-arrow-in-right', 'me-1'), g.role === 'admin' ? 'Open organizer page' : 'Open my page')));
+    }
+  };
+  renderList();
+  return { el: host, refresh: renderList };
+}
+
+// Only the group name is visible by default; budget, date and notes sit behind
+// an "Add details" disclosure (opened when editing an existing group).
+function groupDetailsFields(group = {}, { open = false, flat = false } = {}) {
+  const name = h('input', { type: 'text', class: 'form-control form-control-lg', id: 'groupName', required: true, maxlength: GROUP_NAME_MAX, placeholder: 'Family Christmas 2026', autocomplete: 'off' });
+  name.value = group.name || '';
+  const budget = h('input', { type: 'text', class: 'form-control', id: 'groupBudget', maxlength: 60, placeholder: 'e.g. around 25 EUR' });
+  budget.value = group.budget || '';
+  const date = h('input', { type: 'date', class: 'form-control', id: 'groupDate' });
+  date.value = group.exchangeDate || '';
+  const desc = textareaWithCounter({ id: 'groupDesc', label: 'Notes / rules (optional)', value: group.description || '', max: 1000, rows: 3, placeholder: 'Where and when we meet, house rules, anything else…' });
+  const detailFields = [
+    h('div', { class: 'row g-3' },
+      h('div', { class: 'col-sm-6 mb-3' }, h('label', { class: 'form-label fw-bold', for: 'groupBudget', text: 'Budget (optional)' }), budget),
+      h('div', { class: 'col-sm-6 mb-3' }, h('label', { class: 'form-label fw-bold', for: 'groupDate', text: 'Exchange date (optional)' }), date)),
+    desc.el,
+  ];
+  const el = h('div', null,
+    h('div', { class: 'mb-3' }, h('label', { class: 'form-label fw-bold', for: 'groupName' }, 'Group name ', h('span', { class: 'text-danger', 'aria-hidden': 'true' }, '*')), name),
+    // flat: fields rendered directly (edit form); otherwise behind a collapsed "Add details" disclosure
+    flat ? detailFields : h('details', { class: 'field-disclosure mb-3', open: open || null },
+      h('summary', null, icon('plus-circle', 'me-1'), 'Add details (budget, date, rules)'),
+      h('div', { class: 'mt-2' }, detailFields)));
+  const values = () => ({
+    name: name.value.trim(),
+    budget: budget.value.trim() || null,
+    exchangeDate: date.value || null,
+    description: desc.textarea.value.trim() || null,
+  });
+  return { el, values, name };
+}
+
+function createGroupSection({ onCreated } = {}) {
+  const fields = groupDetailsFields();
+  const submit = h('button', { type: 'submit', class: 'btn btn-primary btn-lg w-100' }, icon('gift', 'me-1'), 'Create group');
+  const form = h('form', { novalidate: true, 'aria-label': 'Create a group' }, fields.el, submit);
+  const section = panel(
+    h('div', { class: 'hero', id: 'create' },
+      h('img', { class: 'hero__art mb-2', src: '/images/gift.svg', alt: '', width: 96, height: 96 }),
+      h('h1', { class: 'display-6', text: 'Secret Santa, the easy way' }),
+      h('p', { class: 'lead', text: 'Create a group, share one link, everyone draws a name. No accounts, no email.' }),
+      form));
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const body = fields.values();
+    if (!body.name) { fields.name.focus(); toast('Please give your group a name.', 'error'); return; }
+    setBusy(submit, true, 'Creating…');
+    try {
+      const data = await api.createGroup(body);
+      rememberGroup({ groupId: data.group.id, name: data.group.name, role: 'admin', token: data.adminToken });
+      toast('Group created!');
+      section.replaceWith(adminLinkCreatedSection(data.group, data.adminToken));
+      if (onCreated) onCreated();
+      window.scrollTo({ top: 0 });
+    } catch (err) {
+      toast(err.message, 'error');
+      setBusy(submit, false);
+    }
+  });
+  return section;
+}
+
+function adminLinkCreatedSection(group, adminToken) {
+  const adminPath = `/g/${enc(group.id)}/admin/${enc(adminToken)}`;
+  const url = absoluteUrl(adminPath);
+  const save = h('button', { type: 'button', class: 'btn btn-primary btn-lg w-100 mb-2' }, icon(navigator.share ? 'share' : 'clipboard', 'me-1'), 'Save organizer link');
+  save.addEventListener('click', () => shareLink(url, { title: `Organizer link - ${group.name}`, text: 'My Secret Santa organizer link (keep it private)', copiedMessage: 'Organizer link copied - paste it somewhere safe' }));
+  return panel(
+    h('div', { class: 'd-flex align-items-center flex-wrap gap-2 mb-2' }, pill('Created', 'gold'), h('h2', { class: 'mb-0', text: group.name })),
+    h('p', { class: 'warning-box mb-3' }, icon('exclamation-triangle-fill', 'me-1'), h('strong', null, 'Save this organizer link'), ', it is the only way to manage the group.'),
+    save,
+    linkText(url, 'Organizer link'),
+    h('a', { class: 'btn btn-outline-success w-100 mt-3', href: adminPath }, icon('sliders', 'me-1'), 'Open organizer page'));
+}
+
+// ---------------------------------------------------------------------------
+// View: About
+// ---------------------------------------------------------------------------
+function aboutView() {
+  setTitle('How it works');
+  return h('div', null,
+    panel(h('h1', { text: 'How it works' }),
+      h('div', { class: 'door-grid' },
+        door('', pill('Step 1', 'red'), h('h3', { class: 'calendar-door__title', text: 'Organizer creates a group' }),
+          h('p', { class: 'mb-0', text: 'Name, budget, date, rules. The organizer receives a private organizer link (shown once) and a public join link.' })),
+        door('green', pill('Step 2'), h('h3', { class: 'calendar-door__title', text: 'Everyone joins' }),
+          h('p', { class: 'mb-0', text: 'Participants open the join link, type their name and an optional wishlist, and get a personal link to come back to later.' })),
+        door('', pill('Step 3', 'red'), h('h3', { class: 'calendar-door__title', text: 'Draw names' }),
+          h('p', { class: 'mb-0', text: 'The organizer may add exclusions (pairs who should not draw each other) and presses Draw. Needs at least 3 people. Joining closes after the draw.' })),
+        door('solved', pill('Reveal', 'gold'), h('h3', { class: 'calendar-door__title', text: 'Open your envelope' }),
+          h('p', { class: 'mb-0', text: 'Each participant opens their personal link to find out who they are gifting, plus that person\'s wishlist.' })),
+        door('blue', pill('Notes', 'grey'), h('h3', { class: 'calendar-door__title', text: 'Anonymous notes' }),
+          h('p', { class: 'mb-0', text: 'Ask your giftee a question ("socks or scarf?") anonymously. They can answer their Secret Santa without learning who it is.' })),
+        door('locked', pill('Secret', 'grey'), h('h3', { class: 'calendar-door__title', text: 'Even from the organizer' }),
+          h('p', { class: 'mb-0', text: 'Assignments are never shown on the organizer page; the organizer only sees that the draw happened. Exclusions are capped so they cannot narrow the draw down, and everyone can see how many pairs were set.' })))),
+    panel(h('h2', null, icon('shield-check', 'me-2'), 'Privacy'),
+      h('ul', null,
+        h('li', null, h('strong', null, 'No accounts, no email. '), 'Links are the key: anyone holding a link can do what that link allows. Share join links freely; keep organizer and personal links private.'),
+        h('li', null, h('strong', null, 'What we store: '), 'group name, budget, date, description, participant names, wishlists, exclusions, assignments and anonymous notes. Nothing else.'),
+        h('li', null, h('strong', null, 'Where: '), 'in a Cloudflare database. The secret part of each link is stored scrambled, so even we cannot rebuild your links.'),
+        h('li', null, h('strong', null, 'Your browser: '), 'remembers your groups and links on this device so "My groups" works. Nothing is sent anywhere else.'),
+        h('li', null, h('strong', null, 'Deleting: '), 'the organizer can delete the whole group at any time; this removes all participants, assignments and notes.'),
+        h('li', null, h('strong', null, 'Retention: '), 'groups are removed automatically about 90 days after their exchange date (or after they were created, if no date was set).'))),
+    panel(h('h2', null, icon('code-slash', 'me-2'), 'Open source'),
+      h('p', { class: 'mb-0' }, 'Plain JavaScript, Bootstrap 5 with the Bootswatch Sketchy theme, Cloudflare Workers and D1. ',
+        REPO_URL ? h('a', { href: REPO_URL, target: '_blank', rel: 'noopener' }, 'Source code') : 'Source code is published in a public repository.')));
+}
+
+// ---------------------------------------------------------------------------
+// View: Join page  /g/:id
+// ---------------------------------------------------------------------------
+async function joinView({ id }) {
+  let data;
+  try {
+    data = await api.getGroup(id);
+  } catch (err) {
+    if (err.status === 404) return errorPanel('Group not found', 'This group does not exist or has been deleted by its organizer.');
+    throw err;
+  }
+  const { group, participants } = data;
+  setTitle(group.name);
+  updateGroupName(group.id, group.name);
+
+  const mine = findGroup(group.id, 'participant');
+  const adminMine = findGroup(group.id, 'admin');
+
+  const countPill = pill(`${participants.length} joined`, 'grey');
+  const header = panel(
+    h('div', { class: 'd-flex align-items-center flex-wrap gap-2 mb-2' }, statusPill(group.status), countPill),
+    h('h1', { text: group.name }),
+    groupMeta(group),
+    group.exclusionCount > 0 ? h('p', { class: 'small text-muted mt-2 mb-0' }, icon('people-fill', 'me-1'), `The organizer set ${group.exclusionCount} exclusion pair${group.exclusionCount === 1 ? '' : 's'} (people who must not draw each other).`) : null,
+    adminMine ? h('p', { class: 'mt-3 mb-0' }, h('a', { class: 'btn btn-outline-success', href: `/g/${enc(group.id)}/admin/${enc(adminMine.token)}` }, icon('sliders', 'me-1'), 'You organize this group - open organizer page')) : null,
+  );
+
+  const names = h('div');
+  const renderNames = () => {
+    clear(names);
+    const me = findGroup(group.id, 'participant');
+    appendChildren(names, participants.length
+      ? participants.map((p) => h('span', { class: 'name-pill' + (me && me.participantName === p.name ? ' name-pill--me' : '') }, icon('person-fill'), h('span', { text: p.name })))
+      : [h('p', { class: 'muted-note mb-0', text: 'Nobody has joined yet. Be the first!' })]);
+    countPill.textContent = `${participants.length} joined`;
+  };
+  renderNames();
+  const who = panel(h('h2', null, icon('people', 'me-2'), 'Who is in'), names);
+
+  // Called by the join form after a successful join: keeps the list and count in sync.
+  const onJoined = (participant) => {
+    participants.push({ id: participant.id, name: participant.name });
+    renderNames();
+  };
+
+  let action;
+  if (mine) {
+    const welcome = door('solved',
+      pill('You joined', 'gold'),
+      h('h3', { class: 'calendar-door__title', text: `Welcome back${mine.participantName ? ', ' + mine.participantName : ''}!` }),
+      h('p', null, group.status === 'drawn' ? 'The draw is done - open your personal page to see who you are gifting.' : 'The draw has not happened yet. Open your personal page to edit your wishlist and check back later.'),
+      h('a', { class: 'btn btn-success btn-lg w-100', href: `/g/${enc(group.id)}/p/${enc(mine.token)}` }, icon('envelope-heart', 'me-1'), 'Open my page'));
+    if (group.status !== 'drawn') {
+      // Shared device: let another person join from the same browser.
+      const other = h('button', { type: 'button', class: 'btn btn-link mt-2 px-0' }, icon('person-plus', 'me-1'), `Not ${mine.participantName || 'you'}? Join as someone else`);
+      other.addEventListener('click', () => { welcome.replaceWith(joinForm(group, onJoined)); });
+      welcome.append(h('div', null, other));
+    }
+    action = welcome;
+  } else if (group.status === 'drawn') {
+    action = door('locked',
+      pill('Closed', 'grey'),
+      h('h3', { class: 'calendar-door__title', text: 'Draw is done - joining is closed' }),
+      h('p', { class: 'mb-0', text: 'If you already joined, open your personal link (it was shown when you joined and saved in that browser). Otherwise ask the organizer to reset the draw.' }));
+  } else {
+    action = joinForm(group, onJoined);
+  }
+
+  return h('div', null, header, h('div', { class: 'row g-3' }, h('div', { class: 'col-lg-7' }, action), h('div', { class: 'col-lg-5' }, who)));
+}
+
+function joinForm(group, onJoined) {
+  const nameInput = h('input', { type: 'text', class: 'form-control', id: 'joinName', required: true, maxlength: NAME_MAX, autocomplete: 'name', placeholder: 'Your name as others know you' });
+  const wish = textareaWithCounter({ id: 'joinWish', label: 'Wishlist (optional)', max: WISHLIST_MAX, rows: 4, placeholder: 'Ideas for your Secret Santa: sizes, favourite things, things to avoid…' });
+  const submit = h('button', { type: 'submit', class: 'btn btn-primary btn-lg w-100' }, icon('person-plus', 'me-1'), 'Join');
+  const form = h('form', { novalidate: true },
+    h('div', { class: 'mb-3' }, h('label', { class: 'form-label fw-bold', for: 'joinName' }, 'Your name ', h('span', { class: 'text-danger', 'aria-hidden': 'true' }, '*')), nameInput),
+    h('details', { class: 'field-disclosure mb-3' },
+      h('summary', null, icon('plus-circle', 'me-1'), 'Add a wishlist (optional)'),
+      h('div', { class: 'mt-2' }, wish.el)),
+    submit);
+  const card = door('green', pill('Join'), h('h3', { class: 'calendar-door__title', text: 'Join this Secret Santa' }), form);
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = nameInput.value.trim();
+    if (!name) { nameInput.focus(); toast('Please enter your name.', 'error'); return; }
+    setBusy(submit, true, 'Joining…');
+    try {
+      const data = await api.join(group.id, { name, wishlist: wish.textarea.value.trim() || undefined });
+      rememberGroup({ groupId: group.id, name: group.name, role: 'participant', token: data.token, participantName: data.participant.name });
+      toast(`Welcome, ${data.participant.name}!`);
+      card.replaceWith(joinedSection(group, data.participant, data.token));
+      if (onJoined) onJoined(data.participant);
+    } catch (err) {
+      toast(err.message, 'error');
+      setBusy(submit, false);
+      if (err.status === 409) nameInput.focus();
+    }
+  });
+  return card;
+}
+
+function joinedSection(group, participant, token) {
+  const path = `/g/${enc(group.id)}/p/${enc(token)}`;
+  const url = absoluteUrl(path);
+  const save = h('button', { type: 'button', class: 'btn btn-primary btn-lg w-100 mb-2' }, icon(navigator.share ? 'share' : 'clipboard', 'me-1'), 'Save my link');
+  save.addEventListener('click', () => shareLink(url, { title: `My Secret Santa link - ${group.name}`, text: 'My personal Secret Santa link (keep it private)', copiedMessage: 'Personal link copied - paste it somewhere safe' }));
+  return door('solved',
+    pill('Joined', 'gold'),
+    h('h3', { class: 'calendar-door__title', text: `You're in, ${participant.name}!` }),
+    save,
+    linkText(url, 'Your personal link'),
+    h('p', { class: 'hint-line mb-3' }, icon('exclamation-triangle-fill', 'me-1'), 'Keep this link, it is the only way back in.'),
+    h('a', { class: 'btn btn-outline-success w-100', href: path }, icon('envelope-heart', 'me-1'), 'Open my page'));
+}
+
+// ---------------------------------------------------------------------------
+// View: Participant page  /g/:id/p/:token
+// ---------------------------------------------------------------------------
+async function participantView({ id, token }) {
+  let data;
+  try {
+    data = await api.getMe(id, token);
+  } catch (err) {
+    // A dead link must not linger in "My groups" or keep the join page in "Welcome back" mode.
+    if (err.status === 401 || err.status === 403) {
+      forgetGroup(id, 'participant', token);
+      return errorPanel('This personal link is not valid', 'The link may be incomplete or the organizer removed you from the group. Check the link you saved or ask the organizer.');
+    }
+    if (err.status === 404) {
+      forgetGroup(id, 'participant');
+      forgetGroup(id, 'admin');
+      return errorPanel('Group not found', 'This group does not exist or has been deleted by its organizer.');
+    }
+    throw err;
+  }
+  const { group, me, giftee } = data;
+  setTitle(`${me.name} · ${group.name}`);
+  rememberGroup({ groupId: group.id, name: group.name, role: 'participant', token, participantName: me.name });
+
+  const header = panel(
+    h('div', { class: 'd-flex align-items-center flex-wrap gap-2 mb-2' }, statusPill(group.status), pill(`Hi ${me.name}`, 'grey')),
+    h('h1', { text: group.name }),
+    groupMeta(group),
+    group.exclusionCount > 0 ? h('p', { class: 'small text-muted mt-2 mb-0' }, icon('people-fill', 'me-1'), `The organizer set ${group.exclusionCount} exclusion pair${group.exclusionCount === 1 ? '' : 's'} (people who must not draw each other).`) : null);
+
+  // Notes name the giftee, so they only appear once the envelope has been opened
+  // (otherwise the reveal would be spoiled by the "To <name>" heading).
+  let notes = null;
+  const showNotes = () => {
+    if (notes || group.status !== 'drawn' || !giftee) return;
+    notes = notesSection(group, token, giftee);
+    left.append(notes);
+  };
+  const hideNotes = () => {
+    if (!notes) return;
+    notes.remove();
+    notes = null;
+    runNotesCleanups();
+  };
+  const key = openedKey(group.id, me.id, group.drawnAt);
+  const left = h('div', { class: 'col-lg-7' }, revealCard(group, giftee, { onOpen: showNotes, onClose: hideNotes, key }));
+  const right = h('div', { class: 'col-lg-5' }, wishlistEditor(group, me, token), personalLinkCard(group, token));
+
+  if (group.status === 'drawn' && giftee && wasOpened(key)) showNotes();
+
+  return h('div', null, header, h('div', { class: 'row g-3' }, left, right));
+}
+
+// Notes polling registers cleanups; when the notes panel is hidden mid-view
+// we run (and drop) only those, leaving other view cleanups in place.
+let notesCleanups = [];
+function onNotesCleanup(fn) {
+  notesCleanups.push(fn);
+  onCleanup(fn);
+}
+function runNotesCleanups() {
+  const fns = notesCleanups;
+  notesCleanups = [];
+  for (const fn of fns) { try { fn(); } catch { /* ignore */ } }
+}
+
+function revealCard(group, giftee, { onOpen, onClose, key } = {}) {
+  if (group.status !== 'drawn' || !giftee) {
+    return door('locked',
+      pill('Waiting', 'grey'),
+      h('h3', { class: 'calendar-door__title' }, icon('hourglass-split', 'me-2'), "You're in! Waiting for the organizer to draw names."),
+      h('p', { class: 'mb-0', text: 'Come back to this page later - your envelope will be waiting here. Meanwhile you can fill in your wishlist below.' }));
+  }
+
+  // Heading and intro live in .reveal-head so they can fade out while the letter slides up.
+  const head = h('div', { class: 'reveal-head' }, pill('Drawn', 'gold'), h('h3', { class: 'calendar-door__title', text: 'Your Secret Santa assignment' }));
+  const card = door('green reveal', head);
+  const showResult = (animate) => {
+    const hideBtn = h('button', { type: 'button', class: 'btn btn-link btn-sm text-muted mt-2' }, icon('envelope', 'me-1'), 'Hide');
+    hideBtn.addEventListener('click', () => {
+      markOpened(key, false);
+      card.replaceWith(revealCard(group, giftee, { onOpen, onClose, key }));
+      if (onClose) onClose();
+    });
+    return h('div', { class: animate ? 'reveal-result' : '' },
+      h('p', { class: 'mb-1 mt-2', text: 'You are gifting' }),
+      h('div', { class: 'giftee-name mb-3' }, icon('gift-fill', 'me-2'), h('span', { text: giftee.name })),
+      h('h4', { class: 'h6 text-start', text: `${giftee.name}'s wishlist` }),
+      h('div', { class: 'text-start' }, wishlistBlock(giftee.wishlist, `${giftee.name} has not written a wishlist yet. You can ask them anonymously below!`)),
+      h('p', { class: 'small text-muted mt-3 mb-0', text: 'Keep it secret! Nobody else - not even the organizer - can see this.' }),
+      hideBtn);
+  };
+
+  if (wasOpened(key)) {
+    card.append(showResult(false));
+    return card;
+  }
+
+  // The envelope IS the button; its hint text is the visible label. The letter
+  // inside (with the name) is hidden from assistive tech until it is opened.
+  const envelope = h('button', { type: 'button', class: 'envelope', 'aria-label': 'Open your envelope' },
+    h('span', { class: 'envelope__back' }),
+    h('span', { class: 'envelope__letter', 'aria-hidden': 'true' }, h('span', { class: 'small text-muted', text: 'You are gifting…' }), h('span', { class: 'envelope__letter-name', text: giftee.name })),
+    h('span', { class: 'envelope__front' }),
+    h('span', { class: 'envelope__flap' }),
+    h('span', { class: 'envelope__seal' }, icon('gift-fill')),
+    h('span', { class: 'envelope__hint', text: 'Open your envelope' }));
+  const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let opened = false;
+  envelope.addEventListener('click', () => {
+    if (opened) return;
+    opened = true;
+    card.classList.add('is-opening');
+    envelope.classList.add('is-open');
+    envelope.setAttribute('aria-label', `You are gifting ${giftee.name}`);
+    markOpened(key, true);
+    setTimeout(() => {
+      intro.remove();
+      card.classList.remove('is-opening');
+      envelope.replaceWith(showResult(true));
+      if (onOpen) onOpen();
+    }, reduce ? 50 : 1700);
+  });
+  const intro = h('p', { class: 'mb-1', text: 'Names have been drawn. Tap the envelope to see who you are gifting.' });
+  head.append(intro);
+  card.append(envelope);
+  return card;
+}
+
+function wishlistEditor(group, me, token) {
+  const wish = textareaWithCounter({ id: 'myWish', label: 'My wishlist', value: me.wishlist || '', max: WISHLIST_MAX, rows: 5, placeholder: 'Help your Secret Santa: ideas, sizes, things you already have…' });
+  const save = h('button', { type: 'submit', class: 'btn btn-success w-100' }, icon('save', 'me-1'), 'Save wishlist');
+  const form = h('form', { novalidate: true }, wish.el, save);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    setBusy(save, true, 'Saving…');
+    try {
+      const data = await api.patchMe(group.id, token, { wishlist: wish.textarea.value.trim() });
+      if (data && data.me) wish.textarea.value = data.me.wishlist || '';
+      wish.count.textContent = `${wish.textarea.value.length} / ${WISHLIST_MAX}`;
+      toast('Wishlist saved');
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      setBusy(save, false);
+    }
+  });
+  return door('', pill('You', 'red'), h('h3', { class: 'calendar-door__title', text: me.name }),
+    h('p', { class: 'small text-muted', text: group.status === 'drawn' ? 'Your Secret Santa can see this.' : 'Only your Secret Santa will see this after the draw.' }), form);
+}
+
+function personalLinkCard(group, token) {
+  const url = absoluteUrl(`/g/${enc(group.id)}/p/${enc(token)}`);
+  const save = h('button', { type: 'button', class: 'btn btn-outline-success w-100 mb-2' }, icon(navigator.share ? 'share' : 'clipboard', 'me-1'), 'Save my link');
+  save.addEventListener('click', () => shareLink(url, { title: `My Secret Santa link - ${group.name}`, text: 'My personal Secret Santa link (keep it private)', copiedMessage: 'Personal link copied - paste it somewhere safe' }));
+  return door('blue', pill('Your link', 'grey'), h('h3', { class: 'calendar-door__title', text: 'Your personal link' }),
+    h('p', { class: 'small', text: 'Keep it, it is the only way back in.' }),
+    save,
+    linkText(url, 'Your personal link'),
+    h('div', { class: 'mt-2' }, h('a', { class: 'btn btn-link px-0', href: `/g/${enc(group.id)}` }, icon('people', 'me-1'), 'See who else is in the group')));
+}
+
+// ---- Anonymous notes --------------------------------------------------------
+function notesSection(group, token, giftee) {
+  const toGifteeList = h('div', { class: 'notes-thread', role: 'log', 'aria-live': 'polite', 'aria-label': `Notes with ${giftee.name}` });
+  const fromSantaList = h('div', { class: 'notes-thread', role: 'log', 'aria-live': 'polite', 'aria-label': 'Notes with your Secret Santa' });
+  const state = { toGiftee: [], fromSanta: [] };
+  const composers = {
+    giftee: noteComposer('giftee', `Ask ${giftee.name} something, anonymously…`, 'noteToGiftee'),
+    santa: noteComposer('santa', 'Reply to your Secret Santa…', 'noteToSanta'),
+  };
+
+  function renderThread(list, messages, mineRole, otherLabel) {
+    clear(list);
+    if (!messages.length) {
+      list.append(h('p', { class: 'muted-note mb-0 text-center p-2', text: 'No notes yet.' }));
+      return;
+    }
+    for (const m of messages) {
+      const mine = m.fromRole === mineRole;
+      list.append(h('div', { class: 'note' + (mine ? ' note--mine' : '') },
+        h('span', { text: m.body }),
+        h('span', { class: 'note__meta', text: `${mine ? 'You' : otherLabel} · ${formatDateTime(m.createdAt)}` })));
+    }
+    list.scrollTop = list.scrollHeight;
+  }
+
+  function applyMessages(data) {
+    state.toGiftee = Array.isArray(data.toGiftee) ? data.toGiftee : [];
+    state.fromSanta = Array.isArray(data.fromSanta) ? data.fromSanta : [];
+    renderThread(toGifteeList, state.toGiftee, 'santa', giftee.name);
+    renderThread(fromSantaList, state.fromSanta, 'giftee', 'Your Secret Santa');
+    composers.giftee.setFull(state.toGiftee.length >= NOTE_THREAD_MAX);
+    composers.santa.setFull(state.fromSanta.length >= NOTE_THREAD_MAX);
+  }
+
+  let loading = false;
+  async function refresh(silent = true) {
+    if (loading) return;
+    loading = true;
+    try {
+      applyMessages(await api.getMessages(group.id, token));
+    } catch (err) {
+      if (!silent) toast(err.message, 'error');
+    } finally {
+      loading = false;
+    }
+  }
+
+  for (const key of Object.keys(composers)) {
+    composers[key].onSend(async (body) => {
+      await api.sendMessage(group.id, token, key, body);
+      toast('Note sent');
+      await refresh(false);
+    });
+  }
+
+  // Poll every 20s while the tab is visible.
+  let timer = null;
+  const startPolling = () => { if (!timer) timer = setInterval(() => { if (document.visibilityState === 'visible') refresh(true); }, NOTES_POLL_MS); };
+  const stopPolling = () => { if (timer) { clearInterval(timer); timer = null; } };
+  const onVisibility = () => { if (document.visibilityState === 'visible') { refresh(true); startPolling(); } else stopPolling(); };
+  document.addEventListener('visibilitychange', onVisibility);
+  startPolling();
+  onNotesCleanup(() => { stopPolling(); document.removeEventListener('visibilitychange', onVisibility); });
+
+  refresh(false);
+
+  return panel(
+    h('h2', null, icon('chat-heart', 'me-2'), 'Anonymous notes'),
+    h('p', { class: 'small text-muted', text: 'Nobody can see who wrote a note. New notes appear automatically.' }),
+    h('div', { class: 'row g-3' },
+      h('div', { class: 'col-md-6' }, door('', pill('Ask your giftee anonymously', 'red'),
+        h('h3', { class: 'calendar-door__title h5' }, 'To ', h('span', { text: giftee.name })),
+        h('p', { class: 'small text-muted', text: `${giftee.name} sees these as "Your Secret Santa asks…".` }),
+        toGifteeList, composers.giftee.el)),
+      h('div', { class: 'col-md-6' }, door('green', pill('From your Secret Santa'),
+        h('h3', { class: 'calendar-door__title h5', text: 'From your Secret Santa' }),
+        h('p', { class: 'small text-muted', text: 'Questions from the person gifting you. Reply without learning who it is.' }),
+        fromSantaList, composers.santa.el))));
+}
+
+function noteComposer(thread, placeholder, id) {
+  const ta = h('textarea', { class: 'form-control', id, rows: 2, maxlength: NOTE_MAX, placeholder, 'aria-label': placeholder });
+  const count = h('span', { class: 'char-count', text: `0 / ${NOTE_MAX}` });
+  ta.addEventListener('input', () => { count.textContent = `${ta.value.length} / ${NOTE_MAX}`; });
+  const send = h('button', { type: 'submit', class: 'btn btn-primary' }, icon('send', 'me-1'), 'Send');
+  const full = h('div', { class: 'form-text text-danger d-none', text: `No more notes can be sent here (${NOTE_THREAD_MAX} max).` });
+  const form = h('form', { class: 'mt-2', novalidate: true }, ta,
+    h('div', { class: 'd-flex justify-content-between align-items-center mt-2' }, count, send), full);
+  let handler = null;
+  ta.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') form.requestSubmit(); });
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const body = ta.value.trim();
+    if (!body) { ta.focus(); return; }
+    if (!handler) return;
+    setBusy(send, true, 'Sending…');
+    try {
+      await handler(body);
+      ta.value = '';
+      count.textContent = `0 / ${NOTE_MAX}`;
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      setBusy(send, false);
+    }
+  });
+  return {
+    el: form,
+    onSend(fn) { handler = fn; },
+    setFull(isFull) {
+      full.classList.toggle('d-none', !isFull);
+      ta.disabled = isFull;
+      send.disabled = isFull;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// View: Organizer page  /g/:id/admin/:token
+//
+// Mobile-first: a single column with ONE primary action card at the top
+// (share the join link until 3 people joined, then "Draw names"), a plain
+// participants list, and everything else (exclusions, edit details, reset,
+// delete) behind a "More options" disclosure.
+// ---------------------------------------------------------------------------
+async function adminView({ id, token }) {
+  let data;
+  try {
+    data = await api.getAdmin(id, token);
+  } catch (err) {
+    // Drop dead links from "My groups" so they are not offered again.
+    if (err.status === 401 || err.status === 403) {
+      forgetGroup(id, 'admin');
+      return errorPanel('This organizer link is not valid', 'The link may be incomplete. Check the link you saved when creating the group.');
+    }
+    if (err.status === 404) {
+      forgetGroup(id, 'admin');
+      forgetGroup(id, 'participant');
+      return errorPanel('Group not found', 'This group does not exist or has already been deleted.');
+    }
+    throw err;
+  }
+  const state = { group: data.group, participants: data.participants || [], exclusions: data.exclusions || [], drawError: null };
+  setTitle(`Organizer · ${state.group.name}`);
+  rememberGroup({ groupId: state.group.id, name: state.group.name, role: 'admin', token });
+
+  const headerHost = h('div');
+  const actionHost = h('div');
+  const participantsHost = h('div');
+  const exclusionsHost = h('div');
+  const detailsHost = h('div');
+  const dangerHost = h('div');
+
+  // The disclosure element is created once so its open/closed state survives re-renders.
+  const more = h('details', { class: 'calendar-door calendar-door--blue more-options' },
+    h('summary', null, h('span', null, icon('sliders', 'me-2'), 'More options'), icon('chevron-down')),
+    h('div', { class: 'mt-3' }, exclusionsHost, detailsHost, dangerHost));
+
+  const ctx = {
+    state,
+    token,
+    rerender: null,
+    // Opens "More options" and brings the exclusions card into view (used by the 422 path).
+    showExclusions() {
+      more.open = true;
+      const card = exclusionsHost.firstElementChild;
+      if (!card) return;
+      card.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      const focusable = card.querySelector('select, button:not([disabled])');
+      if (focusable) focusable.focus({ preventScroll: true });
+    },
+  };
+  // Re-renders everything except the details form (so unsaved edits survive
+  // participant/exclusion changes); the details form re-renders itself on save.
+  ctx.rerender = () => {
+    headerHost.replaceChildren(adminHeader(state));
+    actionHost.replaceChildren(primaryActionCard(ctx));
+    participantsHost.replaceChildren(participantsCard(ctx));
+    exclusionsHost.replaceChildren(exclusionsCard(ctx));
+    dangerHost.replaceChildren(dangerZoneCard(ctx));
+  };
+  const rerenderDetails = () => detailsHost.replaceChildren(editDetailsCard(ctx, () => { ctx.rerender(); rerenderDetails(); }));
+  ctx.rerender();
+  rerenderDetails();
+
+  // No refresh button: the participant list refreshes itself every 30 s while
+  // the tab is visible, and whenever the window regains focus.
+  let timer = null;
+  const silentReload = () => { if (document.visibilityState === 'visible') reloadAdmin(ctx, { silent: true }); };
+  const startPolling = () => { if (!timer) timer = setInterval(silentReload, ADMIN_POLL_MS); };
+  const stopPolling = () => { if (timer) { clearInterval(timer); timer = null; } };
+  const onVisibility = () => { if (document.visibilityState === 'visible') { silentReload(); startPolling(); } else stopPolling(); };
+  document.addEventListener('visibilitychange', onVisibility);
+  window.addEventListener('focus', silentReload);
+  startPolling();
+  onCleanup(() => { stopPolling(); document.removeEventListener('visibilitychange', onVisibility); window.removeEventListener('focus', silentReload); });
+
+  return h('div', { class: 'admin-page' }, headerHost, actionHost, participantsHost, more);
+}
+
+function adminHeader(state) {
+  const { group, participants } = state;
+  return panel(
+    h('div', { class: 'd-flex align-items-center flex-wrap gap-2 mb-2' }, statusPill(group.status), pill(`${participants.length} joined`, 'grey')),
+    h('h1', { text: group.name }),
+    groupMeta(group),
+    group.status === 'drawn' && group.drawnAt ? h('p', { class: 'small text-muted mt-2 mb-0', text: `Names drawn on ${formatDateTime(group.drawnAt)}.` }) : null);
+}
+
+function shareJoinLink(group) {
+  return shareLink(absoluteUrl(`/g/${enc(group.id)}`), {
+    title: `Secret Santa: ${group.name}`,
+    text: `Join our Secret Santa "${group.name}" - add your name and wishlist here:`,
+    copiedMessage: 'Join link copied - paste it in your group chat',
+  });
+}
+
+/** One primary action: share the join link (< 3 people) or draw names (>= 3). */
+function primaryActionCard(ctx) {
+  const { state, token, rerender } = ctx;
+  const { group, participants } = state;
+  const drawn = group.status === 'drawn';
+  const joinPath = `/g/${enc(group.id)}`;
+  const n = participants.length;
+
+  if (drawn) {
+    return door('solved action-card', pill('Drawn', 'gold'),
+      h('h3', { class: 'calendar-door__title', text: 'Names have been drawn' }),
+      h('p', { class: 'status-line' }, 'Everyone can now open their personal link to see who they are gifting. ', h('strong', null, 'You cannot see the assignments'), ' - that is the point of Secret Santa.'),
+      h('p', { class: 'small text-muted mb-0', text: 'Need to change something? Reset the draw under "More options".' }));
+  }
+
+  const canDraw = n >= 3;
+  const card = door(canDraw ? 'green action-card' : 'action-card', pill(canDraw ? 'Ready' : 'Invite', canDraw ? '' : 'red'),
+    h('h3', { class: 'calendar-door__title', text: canDraw ? 'Ready to draw' : 'Invite people' }),
+    h('p', { class: 'status-line', text: canDraw
+      ? `${n} people are in. Drawing closes the group for new joins.`
+      : `${n} of 3 joined so far. Send everyone the join link.` }));
+
+  const alertHost = h('div');
+  if (state.drawError) {
+    alertHost.append(alertBox('warning', icon('exclamation-triangle-fill', 'me-1'), h('strong', null, 'The draw is not possible with these exclusions. '),
+      state.drawError, ' Remove one of the pairs under "Who must not draw whom" and try again.'));
+  }
+
+  const shareBtn = h('button', { type: 'button', class: `btn ${canDraw ? 'btn-outline-success' : 'btn-primary btn-lg'} w-100` },
+    icon(navigator.share ? 'share' : 'clipboard', 'me-1'), 'Share join link');
+  shareBtn.addEventListener('click', () => shareJoinLink(group));
+
+  const drawBtn = h('button', { type: 'button', class: 'btn btn-primary btn-lg w-100' }, icon('shuffle', 'me-1'), 'Draw names');
+  drawBtn.addEventListener('click', async () => {
+    const ex = state.exclusions.length;
+    const ok = await inlineConfirm(drawBtn, {
+      question: `Really draw names for ${n} people?`,
+      detail: `${ex ? `${ex} exclusion pair${ex === 1 ? '' : 's'} will be honoured. ` : ''}Joining closes. You can reset later if needed.`,
+      confirmText: 'Yes, draw',
+    });
+    if (!ok) return;
+    setBusy(drawBtn, true, 'Drawing…');
+    try {
+      const data = await api.draw(group.id, token);
+      state.group = data.group;
+      state.drawError = null;
+      toast('Names drawn! Tell everyone to open their envelope.');
+      rerender();
+    } catch (err) {
+      setBusy(drawBtn, false);
+      if (err.status === 422) {
+        // Persistent, visible error state + take the organizer to the exclusions.
+        state.drawError = err.message;
+        rerender();
+        ctx.showExclusions();
+        return;
+      }
+      toast(err.message, 'error');
+      if (err.status === 409) await reloadAdmin(ctx);
+    }
+  });
+
+  card.append(
+    alertHost,
+    h('div', { class: 'd-grid gap-2 mb-3' }, canDraw ? [drawBtn, shareBtn] : shareBtn),
+    h('p', { class: 'hint-line mb-1', text: 'Join link (tap to copy):' }),
+    linkText(absoluteUrl(joinPath), 'Join link'),
+  );
+  return card;
+}
+
+async function reloadAdmin(ctx, { silent = false } = {}) {
+  const { state, token, rerender } = ctx;
+  // A background refresh never interrupts an inline confirmation or a pending save.
+  if (silent && document.querySelector('.admin-page .inline-confirm, .admin-page .btn[disabled] .spinner-border')) return;
+  try {
+    const data = await api.getAdmin(state.group.id, token);
+    const next = { group: data.group, participants: data.participants || [], exclusions: data.exclusions || [] };
+    const changed = JSON.stringify(next) !== JSON.stringify({ group: state.group, participants: state.participants, exclusions: state.exclusions });
+    if (silent && !changed) return;
+    Object.assign(state, next);
+    rerender();
+  } catch { /* keep current state */ }
+}
+
+function participantsCard(ctx) {
+  const { state, token, rerender } = ctx;
+  const { group, participants } = state;
+  const drawn = group.status === 'drawn';
+  const card = door('green', pill(`${participants.length} participant${participants.length === 1 ? '' : 's'}`),
+    h('h3', { class: 'calendar-door__title', text: 'Participants' }));
+
+  if (!participants.length) {
+    card.append(h('p', { class: 'muted-note mb-0', text: 'Nobody has joined yet. Share the join link!' }));
+    return card;
+  }
+  const list = h('ul', { class: 'list-group participant-list' });
+  for (const p of participants) {
+    const remove = drawn ? null : h('button', { type: 'button', class: 'btn btn-link text-danger', 'aria-label': `Remove ${p.name}` }, 'Remove');
+    if (remove) remove.addEventListener('click', async () => {
+      const ok = await inlineConfirm(remove, { question: `Remove ${p.name}?`, detail: 'Their personal link stops working and their wishlist is deleted. They can join again with the join link.', confirmText: 'Remove', danger: true });
+      if (!ok) return;
+      setBusy(remove, true, '');
+      try {
+        await api.removeParticipant(group.id, token, p.id);
+        state.participants = state.participants.filter((x) => x.id !== p.id);
+        state.exclusions = state.exclusions.filter((x) => x.aId !== p.id && x.bId !== p.id);
+        toast(`${p.name} removed`);
+        rerender();
+      } catch (err) {
+        toast(err.message, 'error');
+        setBusy(remove, false);
+      }
+    });
+    const details = p.wishlist && p.wishlist.trim()
+      ? h('details', null, h('summary', null, icon('card-list', 'me-1'), 'Wishlist'), h('pre', { class: 'wishlist-text mb-2', text: p.wishlist }))
+      : null;
+    list.append(h('li', { class: 'list-group-item' },
+      h('div', { class: 'flex-grow-1 min-w-0' }, h('div', { class: 'fw-bold', text: p.name }), details),
+      remove));
+  }
+  card.append(list);
+  if (drawn) card.append(h('p', { class: 'hint-line mb-0', text: 'Locked after the draw.' }));
+  return card;
+}
+
+function exclusionsCard(ctx) {
+  const { state } = ctx;
+  const { group, participants, exclusions } = state;
+  const drawn = group.status === 'drawn';
+  const nameOf = (pid) => (participants.find((p) => p.id === pid) || {}).name || 'Unknown';
+  const card = door(state.drawError ? 'gold' : '', pill('Exclusions', 'red'), h('h3', { class: 'calendar-door__title', text: 'Who must not draw whom' }),
+    h('p', { class: 'small text-muted', text: 'Add pairs that should not be matched with each other (couples, siblings, people who gifted each other last year). If Ana can\'t draw Ben, Ben can\'t draw Ana either. Don\'t exclude too many pairs - each person needs at least two people they could draw.' }));
+
+  const list = h('div', { class: 'pair-list' });
+  if (!exclusions.length) list.append(h('p', { class: 'muted-note small mb-2', text: 'No exclusions.' }));
+  for (const ex of exclusions) {
+    const rm = h('button', { type: 'button', class: 'btn btn-sm btn-outline-danger btn-icon', disabled: drawn, 'aria-label': `Remove exclusion ${nameOf(ex.aId)} and ${nameOf(ex.bId)}` }, icon('x-lg'));
+    rm.addEventListener('click', async () => {
+      rm.disabled = true;
+      const next = exclusions.filter((x) => !(x.aId === ex.aId && x.bId === ex.bId));
+      await saveExclusions(ctx, next);
+      rm.disabled = false;
+    });
+    list.append(h('div', { class: 'pair' },
+      h('span', null, icon('people-fill', 'me-1'), h('span', { text: nameOf(ex.aId) }), ' ', icon('arrow-left-right', 'mx-1'), ' ', h('span', { text: nameOf(ex.bId) })),
+      rm));
+  }
+  card.append(list);
+
+  if (drawn) {
+    card.append(h('p', { class: 'small text-muted mb-0', text: 'Exclusions are locked after the draw.' }));
+    return card;
+  }
+  if (participants.length < 2) {
+    card.append(h('p', { class: 'small text-muted mb-0', text: 'At least two participants are needed to add an exclusion.' }));
+    return card;
+  }
+
+  const makeSelect = (id, label) => {
+    const sel = h('select', { class: 'form-select', id, 'aria-label': label }, h('option', { value: '', text: label }));
+    for (const p of participants) sel.append(h('option', { value: p.id, text: p.name }));
+    return sel;
+  };
+  const selA = makeSelect('exclA', 'First person');
+  const selB = makeSelect('exclB', 'Second person');
+  const add = h('button', { type: 'submit', class: 'btn btn-success w-100' }, icon('plus-lg', 'me-1'), 'Add pair');
+  const form = h('form', { class: 'row g-2 align-items-end', novalidate: true },
+    h('div', { class: 'col-sm-5' }, h('label', { class: 'form-label small fw-bold', for: 'exclA', text: 'This person' }), selA),
+    h('div', { class: 'col-sm-5' }, h('label', { class: 'form-label small fw-bold', for: 'exclB', text: 'must not draw' }), selB),
+    h('div', { class: 'col-sm-2' }, add));
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const a = selA.value; const b = selB.value;
+    if (!a || !b) { toast('Pick two people.', 'error'); return; }
+    if (a === b) { toast('Pick two different people.', 'error'); return; }
+    const exists = exclusions.some((x) => (x.aId === a && x.bId === b) || (x.aId === b && x.bId === a));
+    if (exists) { toast('That pair is already excluded.', 'error'); return; }
+    setBusy(add, true, 'Saving…');
+    await saveExclusions(ctx, [...exclusions, { aId: a, bId: b }]);
+    setBusy(add, false);
+  });
+  card.append(form);
+  return card;
+}
+
+async function saveExclusions(ctx, next) {
+  const { state, token, rerender } = ctx;
+  try {
+    const data = await api.setExclusions(state.group.id, token, next);
+    state.exclusions = Array.isArray(data && data.exclusions) ? data.exclusions : next;
+    state.drawError = null; // the set changed; the previous "impossible" verdict no longer applies
+    toast('Exclusions saved');
+    rerender();
+  } catch (err) {
+    toast(err.message, 'error');
+    if (err.status === 409) await reloadAdmin(ctx);
+  }
+}
+
+function editDetailsCard(ctx, rerender) {
+  const { state, token } = ctx;
+  const fields = groupDetailsFields(state.group, { flat: true });
+  const save = h('button', { type: 'submit', class: 'btn btn-success w-100' }, icon('save', 'me-1'), 'Save details');
+  const form = h('form', { novalidate: true }, fields.el, save);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const body = fields.values();
+    if (!body.name) { fields.name.focus(); toast('The group needs a name.', 'error'); return; }
+    setBusy(save, true, 'Saving…');
+    try {
+      const data = await api.patchGroup(state.group.id, token, body);
+      state.group = { ...state.group, ...data.group };
+      updateGroupName(state.group.id, state.group.name);
+      setTitle(`Organizer · ${state.group.name}`);
+      toast('Details saved');
+      rerender();
+    } catch (err) {
+      toast(err.message, 'error');
+      setBusy(save, false);
+    }
+  });
+  return door('blue', pill('Details', 'grey'), h('h3', { class: 'calendar-door__title', text: 'Edit group details' }), form);
+}
+
+/** Reset and delete live here, out of the way of the primary action. */
+function dangerZoneCard(ctx) {
+  const { state, token, rerender } = ctx;
+  const { group } = state;
+  const drawn = group.status === 'drawn';
+
+  const resetBtn = h('button', { type: 'button', class: 'btn btn-outline-secondary w-100', disabled: !drawn }, icon('arrow-counterclockwise', 'me-1'), 'Reset draw');
+  resetBtn.addEventListener('click', async () => {
+    const ok = await inlineConfirm(resetBtn, {
+      question: 'Really reset the draw?',
+      detail: 'All assignments and anonymous notes are deleted and joining reopens. Participants keep their personal links and wishlists.',
+      confirmText: 'Yes, reset',
+      danger: true,
+    });
+    if (!ok) return;
+    setBusy(resetBtn, true, 'Resetting…');
+    try {
+      const data = await api.reset(group.id, token);
+      state.group = data.group;
+      toast('Draw reset. Joining is open again.');
+      rerender();
+    } catch (err) {
+      toast(err.message, 'error');
+      setBusy(resetBtn, false);
+    }
+  });
+
+  const deleteBtn = h('button', { type: 'button', class: 'btn btn-link text-danger w-100' }, icon('trash', 'me-1'), 'Delete group');
+  deleteBtn.addEventListener('click', async () => {
+    const ok = await inlineConfirm(deleteBtn, {
+      question: 'Delete this group forever?',
+      detail: 'This permanently deletes the group, all participants, wishlists, assignments and notes. All links stop working.',
+      confirmText: 'Delete forever',
+      danger: true,
+      requireText: 'DELETE',
+    });
+    if (!ok) return;
+    setBusy(deleteBtn, true, 'Deleting…');
+    try {
+      await api.deleteGroup(group.id, token);
+      forgetGroup(group.id, 'admin');
+      forgetGroup(group.id, 'participant');
+      toast('Group deleted');
+      navigate('/');
+    } catch (err) {
+      toast(err.message, 'error');
+      setBusy(deleteBtn, false);
+    }
+  });
+
+  return door('locked', pill('Careful', 'grey'), h('h3', { class: 'calendar-door__title', text: 'Reset or delete' }),
+    h('p', { class: 'small', text: drawn ? 'Resetting clears the assignments and notes, and reopens joining.' : 'Resetting becomes available once names are drawn.' }),
+    h('div', { class: 'd-grid gap-2' }, resetBtn, deleteBtn));
+}
+
+// ---------------------------------------------------------------------------
+// View: 404
+// ---------------------------------------------------------------------------
+function notFoundView() {
+  setTitle('Page not found');
+  return errorPanel('Page not found', 'That page does not exist. If you followed a link, make sure it was copied completely.');
+}
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+(function boot() {
+  const repoSlot = document.getElementById('footer-repo');
+  if (repoSlot && REPO_URL) {
+    repoSlot.append(h('a', { href: REPO_URL, target: '_blank', rel: 'noopener' }, 'Source code'), h('span', { class: 'mx-2', 'aria-hidden': 'true' }, '·'));
+  }
+  render();
+})();
