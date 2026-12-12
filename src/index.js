@@ -501,17 +501,33 @@ async function serveApp(request, env, base) {
   const url = new URL(request.url);
   if (url.pathname === '/api' || url.pathname.startsWith('/api/')) return handleApi(request, env);
   const res = await env.ASSETS.fetch(request);
-  if (!base) return res;
+  if (!base) return rewriteShell(res, url.origin, '');
   const location = res.headers.get('Location');
   if (res.status >= 300 && res.status < 400 && location && location.startsWith('/')) {
     const headers = new Headers(res.headers);
     headers.set('Location', `${base}${location}`);
     return new Response(null, { status: res.status, headers });
   }
+  return rewriteShell(res, url.origin, base);
+}
+
+// The SPA shell is static, but link previews need absolute URLs and a prefixed
+// deployment needs its <base href>, so both are filled in on the way out.
+function rewriteShell(res, origin, base) {
   const type = res.headers.get('Content-Type') || '';
   if (!type.includes('text/html')) return res;
+  // Previews are fetched by other services, so the URL must be the public https one.
+  const publicOrigin = /^http:\/\/(localhost|127\.0\.0\.1)(:|$)/.test(origin) ? origin : origin.replace(/^http:/, 'https:');
+  const absolute = (value) => {
+    if (!value || /^https?:\/\//i.test(value)) return value;
+    const path = value.replace(/^\.?\//, '');
+    return `${publicOrigin}${base}/${path}`;
+  };
   return new HTMLRewriter()
     .on('base[href]', { element(el) { el.setAttribute('href', `${base}/`); } })
+    .on('meta[property="og:url"], meta[property="og:image"], meta[name="twitter:image"]', {
+      element(el) { el.setAttribute('content', absolute(el.getAttribute('content'))); },
+    })
     .transform(res);
 }
 
