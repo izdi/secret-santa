@@ -104,6 +104,7 @@ async function request(method, path, { body, token } = {}) {
 const enc = encodeURIComponent;
 
 const api = {
+  getConfig: () => request('GET', '/api/config'),
   createGroup: (body) => request('POST', '/api/groups', { body }),
   getGroup: (id) => request('GET', `/api/groups/${enc(id)}`),
   join: (id, body) => request('POST', `/api/groups/${enc(id)}/participants`, { body }),
@@ -121,6 +122,32 @@ const api = {
   getMessages: (id, token) => request('GET', `/api/groups/${enc(id)}/me/messages`, { token }),
   sendMessage: (id, token, thread, body) => request('POST', `/api/groups/${enc(id)}/me/messages`, { token, body: { thread, body } }),
 };
+
+// ---------------------------------------------------------------------------
+// Server config: fetched once at boot (GET /api/config). Email fields only
+// render when the server can send mail; when the request fails we assume it cannot.
+// Group payloads also carry `emailEnabled`; when present it wins over the cache.
+// ---------------------------------------------------------------------------
+const config = { emailEnabled: false };
+
+async function loadConfig() {
+  try {
+    const data = await api.getConfig();
+    config.emailEnabled = Boolean(data && data.emailEnabled === true);
+  } catch {
+    config.emailEnabled = false;
+  }
+}
+
+function emailOn(group) {
+  if (group && typeof group.emailEnabled === 'boolean') return group.emailEnabled;
+  return config.emailEnabled;
+}
+
+/** Today as YYYY-MM-DD in UTC (the server validates draw dates against the UTC day). */
+function todayIso() {
+  return new Date().toISOString().slice(0, 10);
+}
 
 // ---------------------------------------------------------------------------
 // Local storage: ss:groups = [{groupId, name, role:'admin'|'participant', token}]
@@ -350,13 +377,33 @@ function formatDateTime(iso) {
   return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
-function groupMeta(group) {
+/** Budget / exchange date / notes; `extra` adds more <li> rows (e.g. the draw mode). */
+function groupMeta(group, extra = []) {
   const items = [];
   if (group.budget) items.push(h('li', null, icon('cash-coin'), h('span', null, h('strong', null, 'Budget: '), h('span', { text: group.budget }))));
   if (group.exchangeDate) items.push(h('li', null, icon('calendar-event'), h('span', null, h('strong', null, 'Exchange: '), h('span', { text: formatDate(group.exchangeDate) }))));
+  for (const row of extra) if (row) items.push(row);
   if (group.description) items.push(h('li', null, icon('card-text'), h('span', { class: 'wishlist-text border-0 p-0 bg-transparent', text: group.description })));
   if (!items.length) return h('p', { class: 'muted-note mb-0', text: 'No budget or date set yet.' });
   return h('ul', { class: 'meta-list' }, items);
+}
+
+function metaRow(iconName, label, value, separator = ': ') {
+  return h('li', null, icon(iconName), h('span', null, h('strong', null, `${label}${separator}`), h('span', { text: value })));
+}
+
+/** Optional email input with a one-line hint underneath. Font size stays >= 16px via .form-control. */
+function emailField({ id, label, value = '', hint, autocomplete = 'email' }) {
+  const input = h('input', { type: 'email', class: 'form-control', id, maxlength: 254, autocomplete, inputmode: 'email', autocapitalize: 'off', spellcheck: 'false', placeholder: 'name@example.com', 'aria-describedby': `${id}Hint` });
+  input.value = value || '';
+  return {
+    el: h('div', { class: 'mb-3' },
+      h('label', { class: 'form-label fw-bold', for: id, text: label }),
+      input,
+      h('div', { class: 'form-text', id: `${id}Hint`, text: hint })),
+    input,
+    value: () => input.value.trim().toLowerCase(),
+  };
 }
 
 function textareaWithCounter({ id, label, value = '', max, rows = 4, placeholder = '', required = false }) {
@@ -573,25 +620,53 @@ function groupDetailsFields(group = {}, { open = false, flat = false } = {}) {
   const date = h('input', { type: 'date', class: 'form-control', id: 'groupDate' });
   date.value = group.exchangeDate || '';
   const desc = textareaWithCounter({ id: 'groupDesc', label: 'Notes / rules (optional)', value: group.description || '', max: 1000, rows: 3, placeholder: 'Where and when we meet, house rules, anything else…' });
+
+  // Automatic draw: a date (UTC day) on which the server draws names by itself.
+  // Locked once names are drawn (the server answers 409 then).
+  const drawn = group.status === 'drawn';
+  const drawDate = h('input', { type: 'date', class: 'form-control', id: 'groupDrawDate', min: todayIso(), disabled: drawn || null, 'aria-describedby': 'groupDrawDateHint' });
+  drawDate.value = group.drawDate || '';
+  const drawField = h('div', { class: 'mb-3' },
+    h('label', { class: 'form-label fw-bold', for: 'groupDrawDate', text: 'Draw names automatically on (optional)' }),
+    drawDate,
+    h('div', { class: 'form-text', id: 'groupDrawDateHint', text: drawn ? 'Names are already drawn.' : 'Leave empty to press the button yourself.' }));
+
+  // Organizer email: only when the server can send mail.
+  const withEmail = emailOn(group);
+  const email = withEmail ? emailField({
+    id: 'groupEmail',
+    label: 'Your email (optional)',
+    value: group.organizerEmail || '',
+    hint: flat ? "We'll tell you when names are drawn." : "We'll send you the organizer link and tell you when names are drawn.",
+  }) : null;
+
   const detailFields = [
     h('div', { class: 'row g-3' },
       h('div', { class: 'col-sm-6 mb-3' }, h('label', { class: 'form-label fw-bold', for: 'groupBudget', text: 'Budget (optional)' }), budget),
       h('div', { class: 'col-sm-6 mb-3' }, h('label', { class: 'form-label fw-bold', for: 'groupDate', text: 'Exchange date (optional)' }), date)),
+    drawField,
+    email ? email.el : null,
     desc.el,
   ];
   const el = h('div', null,
     h('div', { class: 'mb-3' }, h('label', { class: 'form-label fw-bold', for: 'groupName' }, 'Group name ', h('span', { class: 'text-danger', 'aria-hidden': 'true' }, '*')), name),
     // flat: fields rendered directly (edit form); otherwise behind a collapsed "Add details" disclosure
     flat ? detailFields : h('details', { class: 'field-disclosure mb-3', open: open || null },
-      h('summary', null, icon('plus-circle', 'me-1'), 'Add details (budget, date, rules)'),
+      h('summary', null, icon('plus-circle', 'me-1'), withEmail ? 'Add details (budget, dates, email, rules)' : 'Add details (budget, dates, rules)'),
       h('div', { class: 'mt-2' }, detailFields)));
-  const values = () => ({
-    name: name.value.trim(),
-    budget: budget.value.trim() || null,
-    exchangeDate: date.value || null,
-    description: desc.textarea.value.trim() || null,
-  });
-  return { el, values, name };
+  const values = () => {
+    const out = {
+      name: name.value.trim(),
+      budget: budget.value.trim() || null,
+      exchangeDate: date.value || null,
+      description: desc.textarea.value.trim() || null,
+    };
+    // drawDate is left out once drawn (the server would refuse the change).
+    if (!drawn) out.drawDate = drawDate.value || null;
+    if (email) out.organizerEmail = email.value() || null;
+    return out;
+  };
+  return { el, values, name, email: email ? email.input : null };
 }
 
 function createGroupSection({ onCreated } = {}) {
@@ -602,18 +677,23 @@ function createGroupSection({ onCreated } = {}) {
     h('div', { class: 'hero', id: 'create' },
       h('img', { class: 'hero__art mb-2', src: withBase('/images/gift.svg'), alt: '', width: 96, height: 96 }),
       h('h1', { class: 'display-6', text: 'Secret Santa, the easy way' }),
-      h('p', { class: 'lead', text: 'Create a group, share one link, everyone draws a name. No accounts, no email.' }),
+      h('p', { class: 'lead', text: config.emailEnabled
+        ? 'Create a group, share one link, everyone draws a name. No accounts needed.'
+        : 'Create a group, share one link, everyone draws a name. No accounts, no email.' }),
       form));
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const body = fields.values();
     if (!body.name) { fields.name.focus(); toast('Please give your group a name.', 'error'); return; }
+    // Optional fields are simply left out of the create request.
+    if (!body.drawDate) delete body.drawDate;
+    if (!body.organizerEmail) delete body.organizerEmail;
     setBusy(submit, true, 'Creating…');
     try {
       const data = await api.createGroup(body);
       rememberGroup({ groupId: data.group.id, name: data.group.name, role: 'admin', token: data.adminToken });
       toast('Group created!');
-      section.replaceWith(adminLinkCreatedSection(data.group, data.adminToken));
+      section.replaceWith(adminLinkCreatedSection(data.group, data.adminToken, { emailed: Boolean(body.organizerEmail) && emailOn(data.group) }));
       if (onCreated) onCreated();
       window.scrollTo({ top: 0 });
     } catch (err) {
@@ -624,14 +704,16 @@ function createGroupSection({ onCreated } = {}) {
   return section;
 }
 
-function adminLinkCreatedSection(group, adminToken) {
+function adminLinkCreatedSection(group, adminToken, { emailed = false } = {}) {
   const adminPath = `/g/${enc(group.id)}/admin/${enc(adminToken)}`;
   const url = absoluteUrl(adminPath);
   const save = h('button', { type: 'button', class: 'btn btn-primary btn-lg w-100 mb-2' }, icon(navigator.share ? 'share' : 'clipboard', 'me-1'), 'Save organizer link');
   save.addEventListener('click', () => shareLink(url, { title: `Organizer link - ${group.name}`, text: 'My Secret Santa organizer link (keep it private)', copiedMessage: 'Organizer link copied - paste it somewhere safe' }));
   return panel(
     h('div', { class: 'd-flex align-items-center flex-wrap gap-2 mb-2' }, pill('Created', 'gold'), h('h2', { class: 'mb-0', text: group.name })),
-    h('p', { class: 'warning-box mb-3' }, icon('exclamation-triangle-fill', 'me-1'), h('strong', null, 'Save this organizer link'), ', it is the only way to manage the group.'),
+    h('p', { class: 'warning-box mb-3' }, icon('exclamation-triangle-fill', 'me-1'), h('strong', null, 'Save this organizer link'), ', it is the only way to manage the group.',
+      emailed ? ' We also sent it to your email.' : null),
+    group.drawDate ? h('p', { class: 'small text-muted mb-3' }, icon('shuffle', 'me-1'), `Names will be drawn automatically on ${formatDate(group.drawDate)} once at least 3 people have joined.`) : null,
     save,
     linkText(url, 'Organizer link'),
     h('a', { class: 'btn btn-outline-success w-100 mt-3', href: withBase(adminPath) }, icon('sliders', 'me-1'), 'Open organizer page'));
@@ -659,8 +741,9 @@ function aboutView() {
           h('p', { class: 'mb-0', text: 'Assignments are never shown on the organizer page; the organizer only sees that the draw happened. Exclusions are capped so they cannot narrow the draw down, and everyone can see how many pairs were set.' })))),
     panel(h('h2', null, icon('shield-check', 'me-2'), 'Privacy'),
       h('ul', null,
-        h('li', null, h('strong', null, 'No accounts, no email. '), 'Links are the key: anyone holding a link can do what that link allows. Share join links freely; keep organizer and personal links private.'),
-        h('li', null, h('strong', null, 'What we store: '), 'group name, budget, date, description, participant names, wishlists, exclusions, assignments and anonymous notes. Nothing else.'),
+        h('li', null, h('strong', null, config.emailEnabled ? 'No accounts. ' : 'No accounts, no email. '), 'Links are the key: anyone holding a link can do what that link allows. Share join links freely; keep organizer and personal links private.'),
+        config.emailEnabled ? h('li', null, h('strong', null, 'Email is optional. '), 'If you leave an address, we send you your link and tell you when names are drawn. Nothing else, no newsletters.') : null,
+        h('li', null, h('strong', null, 'What we store: '), `group name, budget, dates, description, participant names, wishlists, exclusions, assignments${config.emailEnabled ? ', email addresses you chose to leave' : ''} and anonymous notes. Nothing else.`),
         h('li', null, h('strong', null, 'Where: '), 'in a Cloudflare database. The secret part of each link is stored scrambled, so even we cannot rebuild your links.'),
         h('li', null, h('strong', null, 'Your browser: '), 'remembers your groups and links on this device so "My groups" works. Nothing is sent anywhere else.'),
         h('li', null, h('strong', null, 'Deleting: '), 'the organizer can delete the whole group at any time; this removes all participants, assignments and notes.'),
@@ -692,7 +775,7 @@ async function joinView({ id }) {
   const header = panel(
     h('div', { class: 'd-flex align-items-center flex-wrap gap-2 mb-2' }, statusPill(group.status), countPill),
     h('h1', { text: group.name }),
-    groupMeta(group),
+    groupMeta(group, [group.drawDate && group.status !== 'drawn' ? metaRow('shuffle', 'Names are drawn on', formatDate(group.drawDate), ' ') : null]),
     group.exclusionCount > 0 ? h('p', { class: 'small text-muted mt-2 mb-0' }, icon('people-fill', 'me-1'), `The organizer set ${group.exclusionCount} exclusion pair${group.exclusionCount === 1 ? '' : 's'} (people who must not draw each other).`) : null,
     adminMine ? h('p', { class: 'mt-3 mb-0' }, h('a', { class: 'btn btn-outline-success', href: withBase(`/g/${enc(group.id)}/admin/${enc(adminMine.token)}`) }, icon('sliders', 'me-1'), 'You organize this group - open organizer page')) : null,
   );
@@ -744,9 +827,11 @@ async function joinView({ id }) {
 function joinForm(group, onJoined) {
   const nameInput = h('input', { type: 'text', class: 'form-control', id: 'joinName', required: true, maxlength: NAME_MAX, autocomplete: 'name', placeholder: 'Your name as others know you' });
   const wish = textareaWithCounter({ id: 'joinWish', label: 'Wishlist (optional)', max: WISHLIST_MAX, rows: 4, placeholder: 'Ideas for your Secret Santa: sizes, favourite things, things to avoid…' });
+  const email = emailOn(group) ? emailField({ id: 'joinEmail', label: 'Email (optional)', hint: 'Get your link and the draw result by email.' }) : null;
   const submit = h('button', { type: 'submit', class: 'btn btn-primary btn-lg w-100' }, icon('person-plus', 'me-1'), 'Join');
   const form = h('form', { novalidate: true },
     h('div', { class: 'mb-3' }, h('label', { class: 'form-label fw-bold', for: 'joinName' }, 'Your name ', h('span', { class: 'text-danger', 'aria-hidden': 'true' }, '*')), nameInput),
+    email ? email.el : null,
     h('details', { class: 'field-disclosure mb-3' },
       h('summary', null, icon('plus-circle', 'me-1'), 'Add a wishlist (optional)'),
       h('div', { class: 'mt-2' }, wish.el)),
@@ -759,10 +844,12 @@ function joinForm(group, onJoined) {
     if (!name) { nameInput.focus(); toast('Please enter your name.', 'error'); return; }
     setBusy(submit, true, 'Joining…');
     try {
-      const data = await api.join(group.id, { name, wishlist: wish.textarea.value.trim() || undefined });
+      const body = { name, wishlist: wish.textarea.value.trim() || undefined };
+      if (email && email.value()) body.email = email.value();
+      const data = await api.join(group.id, body);
       rememberGroup({ groupId: group.id, name: group.name, role: 'participant', token: data.token, participantName: data.participant.name });
       toast(`Welcome, ${data.participant.name}!`);
-      card.replaceWith(joinedSection(group, data.participant, data.token));
+      card.replaceWith(joinedSection(group, data.participant, data.token, { emailed: Boolean(body.email) }));
       if (onJoined) onJoined(data.participant);
     } catch (err) {
       toast(err.message, 'error');
@@ -773,7 +860,7 @@ function joinForm(group, onJoined) {
   return card;
 }
 
-function joinedSection(group, participant, token) {
+function joinedSection(group, participant, token, { emailed = false } = {}) {
   const path = `/g/${enc(group.id)}/p/${enc(token)}`;
   const url = absoluteUrl(path);
   const save = h('button', { type: 'button', class: 'btn btn-primary btn-lg w-100 mb-2' }, icon(navigator.share ? 'share' : 'clipboard', 'me-1'), 'Save my link');
@@ -781,9 +868,10 @@ function joinedSection(group, participant, token) {
   return door('solved',
     pill('Joined', 'gold'),
     h('h3', { class: 'calendar-door__title', text: `You're in, ${participant.name}!` }),
+    group.drawDate ? h('p', { class: 'mb-2' }, icon('shuffle', 'me-1'), `Names are drawn on ${formatDate(group.drawDate)}.`) : null,
     save,
     linkText(url, 'Your personal link'),
-    h('p', { class: 'hint-line mb-3' }, icon('exclamation-triangle-fill', 'me-1'), 'Keep this link, it is the only way back in.'),
+    h('p', { class: 'hint-line mb-3' }, icon('exclamation-triangle-fill', 'me-1'), emailed ? 'Keep this link, it is the way back in. We also emailed it to you.' : 'Keep this link, it is the only way back in.'),
     h('a', { class: 'btn btn-outline-success w-100', href: withBase(path) }, icon('envelope-heart', 'me-1'), 'Open my page'));
 }
 
@@ -832,7 +920,7 @@ async function participantView({ id, token }) {
     runNotesCleanups();
   };
   const key = openedKey(group.id, me.id, group.drawnAt);
-  const left = h('div', { class: 'col-lg-7' }, revealCard(group, giftee, { onOpen: showNotes, onClose: hideNotes, key }));
+  const left = h('div', { class: 'col-lg-7' }, revealCard(group, giftee, { onOpen: showNotes, onClose: hideNotes, key, me }));
   const right = h('div', { class: 'col-lg-5' }, wishlistEditor(group, me, token), personalLinkCard(group, token));
 
   if (group.status === 'drawn' && giftee && wasOpened(key)) showNotes();
@@ -853,12 +941,14 @@ function runNotesCleanups() {
   for (const fn of fns) { try { fn(); } catch { /* ignore */ } }
 }
 
-function revealCard(group, giftee, { onOpen, onClose, key } = {}) {
+function revealCard(group, giftee, { onOpen, onClose, key, me } = {}) {
   if (group.status !== 'drawn' || !giftee) {
+    const byEmail = me && me.email && emailOn(group) ? " We'll also email you when it happens." : '';
     return door('locked',
       pill('Waiting', 'grey'),
-      h('h3', { class: 'calendar-door__title' }, icon('hourglass-split', 'me-2'), "You're in! Waiting for the organizer to draw names."),
-      h('p', { class: 'mb-0', text: 'Come back to this page later - your envelope will be waiting here. Meanwhile you can fill in your wishlist below.' }));
+      h('h3', { class: 'calendar-door__title' }, icon('hourglass-split', 'me-2'),
+        group.drawDate ? `You're in! Names are drawn on ${formatDate(group.drawDate)}.` : "You're in! Waiting for the organizer to draw names."),
+      h('p', { class: 'mb-0', text: `${group.drawDate ? 'Come back to this page on that day' : 'Come back to this page later'} - your envelope will be waiting here.${byEmail} Meanwhile you can fill in your wishlist below.` }));
   }
 
   // Heading and intro live in .reveal-head so they can fade out while the letter slides up.
@@ -918,16 +1008,28 @@ function revealCard(group, giftee, { onOpen, onClose, key } = {}) {
 
 function wishlistEditor(group, me, token) {
   const wish = textareaWithCounter({ id: 'myWish', label: 'My wishlist', value: me.wishlist || '', max: WISHLIST_MAX, rows: 5, placeholder: 'Help your Secret Santa: ideas, sizes, things you already have…' });
-  const save = h('button', { type: 'submit', class: 'btn btn-success w-100' }, icon('save', 'me-1'), 'Save wishlist');
-  const form = h('form', { novalidate: true }, wish.el, save);
+  // Email (when the server can send mail) is saved together with the wishlist.
+  const email = emailOn(group) ? emailField({
+    id: 'myEmail',
+    label: 'My email (optional)',
+    value: me.email || '',
+    hint: group.status === 'drawn' ? 'Names are already drawn, so no more emails are coming for this round.' : "We'll email you your envelope link when names are drawn. Only you can see this.",
+  }) : null;
+  const save = h('button', { type: 'submit', class: 'btn btn-success w-100' }, icon('save', 'me-1'), email ? 'Save' : 'Save wishlist');
+  const form = h('form', { novalidate: true }, wish.el, email ? email.el : null, save);
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     setBusy(save, true, 'Saving…');
     try {
-      const data = await api.patchMe(group.id, token, { wishlist: wish.textarea.value.trim() });
-      if (data && data.me) wish.textarea.value = data.me.wishlist || '';
+      const body = { wishlist: wish.textarea.value.trim() };
+      if (email) body.email = email.value() || null;
+      const data = await api.patchMe(group.id, token, body);
+      if (data && data.me) {
+        wish.textarea.value = data.me.wishlist || '';
+        if (email && 'email' in data.me) email.input.value = data.me.email || '';
+      }
       wish.count.textContent = `${wish.textarea.value.length} / ${WISHLIST_MAX}`;
-      toast('Wishlist saved');
+      toast(email ? 'Saved' : 'Wishlist saved');
     } catch (err) {
       toast(err.message, 'error');
     } finally {
@@ -1154,8 +1256,23 @@ function adminHeader(state) {
   return panel(
     h('div', { class: 'd-flex align-items-center flex-wrap gap-2 mb-2' }, statusPill(group.status), pill(`${participants.length} joined`, 'grey')),
     h('h1', { text: group.name }),
-    groupMeta(group),
+    groupMeta(group, [group.status === 'drawn' ? null
+      : metaRow('shuffle', 'Draw', group.drawDate ? `automatically on ${formatDate(group.drawDate)}` : 'when you press the button')]),
     group.status === 'drawn' && group.drawnAt ? h('p', { class: 'small text-muted mt-2 mb-0', text: `Names drawn on ${formatDateTime(group.drawnAt)}.` }) : null);
+}
+
+/** "N people were emailed their envelope." - counts participants with notifiedAt; null when nobody left an email. */
+function emailedLine(state) {
+  if (!emailOn(state.group)) return null;
+  const withEmail = state.participants.filter((p) => p.email).length;
+  if (!withEmail) return null;
+  const notified = state.participants.filter((p) => p.notifiedAt).length;
+  const people = (n) => (n === 1 ? '1 person was' : `${n} people were`);
+  let text;
+  if (notified >= withEmail) text = `${people(notified)} emailed their envelope.`;
+  else if (notified === 0) text = `Emails are on their way to the ${withEmail === 1 ? '1 person' : `${withEmail} people`} who left an address.`;
+  else text = `${people(notified)} emailed their envelope so far (${withEmail} left an email).`;
+  return h('p', { class: 'status-line' }, icon('envelope-check', 'me-1'), text);
 }
 
 function shareJoinLink(group) {
@@ -1178,15 +1295,18 @@ function primaryActionCard(ctx) {
     return door('solved action-card', pill('Drawn', 'gold'),
       h('h3', { class: 'calendar-door__title', text: 'Names have been drawn' }),
       h('p', { class: 'status-line' }, 'Everyone can now open their personal link to see who they are gifting. ', h('strong', null, 'You cannot see the assignments'), ' - that is the point of Secret Santa.'),
+      emailedLine(state),
       h('p', { class: 'small text-muted mb-0', text: 'Need to change something? Reset the draw under "More options".' }));
   }
 
   const canDraw = n >= 3;
+  const auto = group.drawDate ? formatDate(group.drawDate) : null;
+  let statusText;
+  if (canDraw) statusText = auto ? `${n} people are in. Names will be drawn automatically on ${auto}. You can also draw now.` : `${n} people are in. Drawing closes the group for new joins.`;
+  else statusText = auto ? `${n} of 3 joined so far. Names will be drawn automatically on ${auto} once at least 3 people have joined. Send everyone the join link.` : `${n} of 3 joined so far. Send everyone the join link.`;
   const card = door(canDraw ? 'green action-card' : 'action-card', pill(canDraw ? 'Ready' : 'Invite', canDraw ? '' : 'red'),
     h('h3', { class: 'calendar-door__title', text: canDraw ? 'Ready to draw' : 'Invite people' }),
-    h('p', { class: 'status-line', text: canDraw
-      ? `${n} people are in. Drawing closes the group for new joins.`
-      : `${n} of 3 joined so far. Send everyone the join link.` }));
+    h('p', { class: 'status-line', text: statusText }));
 
   const alertHost = h('div');
   if (state.drawError) {
@@ -1283,8 +1403,14 @@ function participantsCard(ctx) {
     const details = p.wishlist && p.wishlist.trim()
       ? h('details', null, h('summary', null, icon('card-list', 'me-1'), 'Wishlist'), h('pre', { class: 'wishlist-text mb-2', text: p.wishlist }))
       : null;
+    // Envelope: this person left an email and gets their envelope link by mail.
+    let mail = null;
+    if (p.email && emailOn(group)) {
+      const label = p.notifiedAt ? 'Emailed' : 'Will be emailed';
+      mail = h('i', { class: `bi ${p.notifiedAt ? 'bi-envelope-check-fill' : 'bi-envelope'} participant-mail ms-2`, title: label, role: 'img', 'aria-label': label });
+    }
     list.append(h('li', { class: 'list-group-item' },
-      h('div', { class: 'flex-grow-1 min-w-0' }, h('div', { class: 'fw-bold', text: p.name }), details),
+      h('div', { class: 'flex-grow-1 min-w-0' }, h('div', { class: 'fw-bold' }, h('span', { text: p.name }), mail), details),
       remove));
   }
   card.append(list);
@@ -1375,6 +1501,9 @@ function editDetailsCard(ctx, rerender) {
     e.preventDefault();
     const body = fields.values();
     if (!body.name) { fields.name.focus(); toast('The group needs a name.', 'error'); return; }
+    // An unchanged draw date is not re-sent: a past one (automatic draw still
+    // waiting for 3 people) would otherwise be refused as "in the past".
+    if ('drawDate' in body && body.drawDate === (state.group.drawDate || null)) delete body.drawDate;
     setBusy(save, true, 'Saving…');
     try {
       const data = await api.patchGroup(state.group.id, token, body);
@@ -1462,5 +1591,7 @@ function notFoundView() {
   if (repoSlot && REPO_URL) {
     repoSlot.append(h('a', { href: REPO_URL, target: '_blank', rel: 'noopener' }, 'Source code'), h('span', { class: 'mx-2', 'aria-hidden': 'true' }, '·'));
   }
-  render();
+  // The spinner is already on screen; the first view waits for the config so
+  // email fields never flash in or out.
+  loadConfig().then(render, render);
 })();

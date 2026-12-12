@@ -126,3 +126,54 @@ Most users will be on phones, opening a link someone sent them in a chat. Design
 - No `window.alert/confirm/prompt`. Confirmations are inline (button turns into "Really draw? Yes / No").
 - Deep links must work when opened from a chat app (no reliance on localStorage for access; localStorage only powers "My groups").
 - Loading and error states visible and short ("Couldn't load this group. The link may be wrong.").
+
+## Email notifications and automatic draw (addendum)
+
+Goal: people who leave an email get their personal link and the draw result by email; the organizer can schedule the draw instead of pressing the button. Everything stays optional and the app keeps working with email switched off.
+
+### Platform
+- Cloudflare Email Sending: `send_email` binding named `EMAIL` in wrangler.jsonc (`"send_email": [{ "name": "EMAIL" }]`). Worker API: `await env.EMAIL.send({ to, from, subject, text, html })`; errors throw with a `code` (`E_SENDER_DOMAIN_NOT_AVAILABLE`, `E_RECIPIENT_PLAN_RESTRICTED`, `E_DAILY_LIMIT_EXCEEDED`, ...). Never let an email failure fail the user's request: log and continue.
+- Vars: `EMAIL_FROM` (e.g. `Secret Santa <santa@gosu.team>`), `PUBLIC_URL` (e.g. `https://gosu.team/secret-santa`, no trailing slash; used for links in emails sent from cron where there is no request).
+- Email is **enabled** iff `env.EMAIL && env.EMAIL_FROM && env.PUBLIC_URL`. `GET /api/config` → `{ emailEnabled: boolean }`. Group payloads (public, me, admin) also carry `emailEnabled`.
+- `src/email.js`: `emailEnabled(env)`, `sendMail(env, {to, subject, text, html})` (catches, logs `code`, returns boolean), and the templates below. Escape every user-provided string in HTML. Plain-text part always present. Short, friendly, no jargon. Footer line: "You get this because you joined <group> on Secret Santa. Links are private, do not forward them."
+
+### Schema (migrations/0003_email_and_auto_draw.sql)
+```sql
+ALTER TABLE participants ADD COLUMN email TEXT;
+ALTER TABLE participants ADD COLUMN email_token_hash TEXT;   -- hash of the link token sent by email after the draw
+ALTER TABLE participants ADD COLUMN notified_at TEXT;
+CREATE INDEX IF NOT EXISTS idx_participants_email_token ON participants(email_token_hash);
+ALTER TABLE groups ADD COLUMN organizer_email TEXT;
+ALTER TABLE groups ADD COLUMN draw_at TEXT;                   -- YYYY-MM-DD: draw automatically on this day (UTC), NULL = manual
+```
+Tokens stay hashed. The personal token is only known in plaintext at join time (emailed then, if an email was given). For the draw notification a **fresh** token is generated per participant, its hash stored in `email_token_hash`, and the plaintext put in the email link `/g/:id/p/:token`. Participant auth accepts a token matching either `token_hash` or `email_token_hash`. Reset clears `email_token_hash` and `notified_at`.
+
+### API changes
+- `GET /api/config` → `{ emailEnabled }`.
+- `POST /api/groups` body adds `organizerEmail?` and `drawDate?` (YYYY-MM-DD, today or later, UTC). If organizerEmail and email enabled → send **organizer email**: subject "Your Secret Santa group is ready: <name>", with the organizer link (private) and the join link (to share). Response unchanged plus `group.drawDate`.
+- `PATCH /api/groups/:id` (admin) accepts `organizerEmail` (string or null) and `drawDate` (date or null; must not be in the past when set; 409 if drawn).
+- Admin view: `group.organizerEmail`, `group.drawDate`, each participant has `email` (organizer collected it) and `notifiedAt`.
+- Public group (join page) and `me`: `group.drawDate` (so people see when the draw happens); `me.email`.
+- `POST /api/groups/:id/participants` body adds `email?` (trimmed, lowercased, max 254, simple `x@y.z` check). If given and enabled → send **welcome email**: subject "You're in: <group>", with their personal link and, if `drawDate`, "Names will be drawn on <date>"; else "The organizer will draw names; we'll email you when it happens."
+- `PATCH /api/groups/:id/me` accepts `email` (string or null).
+- Draw (manual `POST /draw` and automatic): after a successful draw call `notifyDraw(env, group)` via `ctx.waitUntil` (pass `ctx` into the router): for each participant with an email → fresh token, store hash, send **draw email**: subject "Names are drawn: <group>", text "Open your envelope to see who you are gifting:" + link; set `notified_at`. If `organizer_email` → "Names are drawn for <group>. N of M people were emailed." Never reveal assignments in any email.
+- `POST /reset` also clears `email_token_hash`, `notified_at`.
+- Validation: `optionalEmail()` in validate.js; `optionalFutureDate()` for drawDate.
+
+### Automatic draw (scheduled handler)
+- Cron runs **hourly** (`"7 * * * *"`); the retention sweep stays in the same handler (cheap).
+- `autoDraw(env)`: groups with `status='open' AND draw_at IS NOT NULL AND draw_at <= <today UTC YYYY-MM-DD>`. For each: load participants + exclusions; if < 3 participants → skip (will retry every hour until the organizer adds people or changes the date; organizer page explains this); run the same guarded draw as the manual route; if impossible because of exclusions → skip and, if organizer email, send once "We couldn't draw names for <group> because of the exclusions" (to avoid hourly spam: only when `draw_at` equals today and the current hour is the first run... simpler: send only if `drawn_at IS NULL` and store nothing extra; accept that it may repeat hourly? No: write the notice time into `drawn_at`? No. Add column? Keep it simple: on failure set `draw_at = NULL` (cancel the automatic draw) and email the organizer that the automatic draw was cancelled and why; the organizer page then shows manual mode.) On success → `notifyDraw`.
+- Share the draw logic between the route and the cron (`performDraw(env, group, {ctx})`).
+
+### Frontend
+- Boot: fetch `/api/config` once (cache in a module variable; on failure assume `emailEnabled=false`). Email fields render only when enabled.
+- Create form, inside "Add details": "Draw names automatically on" (date, optional, hint "Leave empty to press the button yourself") and "Your email" (optional, hint "We'll send you the organizer link and tell you when names are drawn").
+- Join form: "Email" (optional) under the name, hint "Get your link and the draw result by email." Keep the form minimal: name, email, wishlist disclosure, Join.
+- Participant page "You" card: email field next to the wishlist (saved by the same Save button; PATCH `/me` with both).
+- Organizer page: header meta line "Draw: automatically on <date>" or "Draw: when you press the button". Primary card copy: with `drawDate` and <3 people: "Names will be drawn automatically on <date> once at least 3 people have joined."; with ≥3: "Names will be drawn automatically on <date>. You can also draw now." (Draw button stays). After draw: "N people were emailed their envelope." Participant rows: a small envelope icon with title "Will be emailed" when `email` is set. Edit details card: add the two fields.
+- Join page header: "Names are drawn on <date>" when `drawDate`.
+- All copy plain language; dates shown like "Wed, 24 December".
+
+### Config and docs
+- wrangler.jsonc: `send_email` binding, `vars.EMAIL_FROM`, `vars.PUBLIC_URL`, cron hourly. README: Email Sending needs the Workers Paid plan to email arbitrary addresses, and the sender domain onboarded under Compute > Email Service > Email Sending > Onboard Domain (Cloudflare adds the `cf-bounce` DNS records). Without the binding the app simply hides the email fields.
+- Tests: validate.test.js gets cases for `optionalEmail` and `optionalFutureDate`; a unit test for the email templates (escaping, links).

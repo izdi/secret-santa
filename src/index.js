@@ -5,6 +5,7 @@
 import * as db from './db.js';
 import { randomId, randomToken, sha256Hex, timingSafeEqual } from './crypto.js';
 import { draw } from './draw.js';
+import * as mail from './email.js';
 import {
   LIMITS,
   ValidationError,
@@ -15,10 +16,13 @@ import {
   isToken,
   nameKey,
   optionalDate,
+  optionalEmail,
+  optionalFutureDate,
   optionalText,
   readJsonBody,
   requiredText,
   singleLine,
+  todayUtc,
 } from './validate.js';
 
 const PARTICIPANT_ID_ALPHABET =
@@ -52,9 +56,22 @@ function error(status, message) {
   return json({ error: message }, status);
 }
 
+/**
+ * Run work after the response is sent (emails). Falls back to awaiting when
+ * there is no execution context (unit tests).
+ */
+function background(ctx, promise) {
+  const guarded = Promise.resolve(promise).catch((e) => console.error('Background task failed', e));
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(guarded);
+    return Promise.resolve();
+  }
+  return guarded;
+}
+
 // ---------- serializers (never expose hashes / giftee ids where not allowed) ----------
 
-function publicGroup(g, extra = {}) {
+function publicGroup(env, g, extra = {}) {
   return {
     id: g.id,
     name: g.name,
@@ -64,11 +81,19 @@ function publicGroup(g, extra = {}) {
     status: g.status,
     createdAt: g.created_at,
     drawnAt: g.drawn_at ?? null,
+    drawDate: g.draw_at ?? null,
+    emailEnabled: mail.emailEnabled(env),
     ...extra,
   };
 }
 
+/** The participant's own record (includes their email). */
 function meView(p) {
+  return { id: p.id, name: p.name, wishlist: p.wishlist ?? null, email: p.email ?? null };
+}
+
+/** What a santa may see about their giftee: name and wishlist only. */
+function gifteeView(p) {
   return { id: p.id, name: p.name, wishlist: p.wishlist ?? null };
 }
 
@@ -98,9 +123,9 @@ async function requireParticipant(request, env, group) {
   if (!token || !isToken(token)) throw new HttpError(401, 'Personal link required');
   const hash = await sha256Hex(token);
   const p = await db.getParticipantByTokenHash(env.DB, group.id, hash);
-  if (!p || !timingSafeEqual(hash, p.token_hash)) {
-    throw new HttpError(403, 'This personal link is not valid for this group');
-  }
+  // Either the join-time token or the fresh token from the draw email.
+  const ok = p && (timingSafeEqual(hash, p.token_hash) || timingSafeEqual(hash, p.email_token_hash || ''));
+  if (!ok) throw new HttpError(403, 'This personal link is not valid for this group');
   return p;
 }
 
@@ -126,13 +151,19 @@ async function enforceRateLimit(limiter, key) {
 
 // ---------- handlers ----------
 
-async function createGroup(request, env) {
+function getConfig(env) {
+  return json({ emailEnabled: mail.emailEnabled(env) });
+}
+
+async function createGroup(request, env, ctx) {
   await enforceRateLimit(env.CREATE_LIMITER, clientIp(request));
   const body = await readJsonBody(request);
   const name = singleLine(body.name, 'Group name', LIMITS.groupName, true);
   const budget = singleLine(body.budget, 'Budget', LIMITS.budget);
   const exchangeDate = optionalDate(body.exchangeDate, 'Exchange date');
   const description = optionalText(body.description, 'Description', LIMITS.description);
+  const organizerEmail = optionalEmail(body.organizerEmail, 'Your email');
+  const drawAt = optionalFutureDate(body.drawDate, 'Draw date');
 
   const adminToken = randomToken();
   const adminTokenHash = await sha256Hex(adminToken);
@@ -150,13 +181,19 @@ async function createGroup(request, env) {
         description,
         adminTokenHash,
         createdAt: db.nowIso(),
+        organizerEmail,
+        drawAt,
       });
     } catch (e) {
       if (!UNIQUE_RE.test(String(e?.message))) throw e;
     }
   }
   if (!group) throw new HttpError(500, 'Could not allocate a group id, please retry');
-  return json({ group: publicGroup(group), adminToken }, 201);
+  if (organizerEmail && mail.emailEnabled(env)) {
+    const msg = mail.organizerEmail({ base: mail.publicUrl(env), group, adminToken });
+    await background(ctx, mail.sendMail(env, { to: organizerEmail, ...msg }));
+  }
+  return json({ group: publicGroup(env, group), adminToken }, 201);
 }
 
 async function getGroupPublic(env, group) {
@@ -165,19 +202,20 @@ async function getGroupPublic(env, group) {
     db.countExclusions(env.DB, group.id),
   ]);
   return json({
-    group: publicGroup(group, { participantCount: participants.length, exclusionCount }),
+    group: publicGroup(env, group, { participantCount: participants.length, exclusionCount }),
     participants: participants.map((p) => ({ id: p.id, name: p.name })),
   });
 }
 
 const NAME_TAKEN = 'Someone with that name already joined; add a last initial';
 
-async function joinGroup(request, env, group) {
+async function joinGroup(request, env, group, ctx) {
   if (group.status !== 'open') throw new HttpError(409, 'The draw is done; joining is closed');
   await enforceRateLimit(env.JOIN_LIMITER, `${group.id}:${clientIp(request)}`);
   const body = await readJsonBody(request);
   const name = singleLine(body.name, 'Name', LIMITS.participantName, true);
   const wishlist = optionalText(body.wishlist, 'Wishlist', LIMITS.wishlist);
+  const email = optionalEmail(body.email, 'Email');
   const key = nameKey(name);
 
   const count = await db.countParticipants(env.DB, group.id);
@@ -199,6 +237,7 @@ async function joinGroup(request, env, group) {
       wishlist,
       tokenHash,
       createdAt: db.nowIso(),
+      email,
     });
   } catch (e) {
     if (UNIQUE_RE.test(String(e?.message))) throw new HttpError(409, NAME_TAKEN);
@@ -206,6 +245,10 @@ async function joinGroup(request, env, group) {
   }
   // The insert is conditional on the group still being open (draw raced us).
   if (!participant) throw new HttpError(409, 'The draw just happened; joining is closed');
+  if (email && mail.emailEnabled(env)) {
+    const msg = mail.welcomeEmail({ base: mail.publicUrl(env), group, participant, token });
+    await background(ctx, mail.sendMail(env, { to: email, ...msg }));
+  }
   return json({ participant: meView(participant), token }, 201);
 }
 
@@ -215,11 +258,16 @@ async function adminView(env, group) {
     db.getExclusions(env.DB, group.id),
   ]);
   return json({
-    group: publicGroup(group, { participantCount: participants.length }),
+    group: publicGroup(env, group, {
+      participantCount: participants.length,
+      organizerEmail: group.organizer_email ?? null,
+    }),
     participants: participants.map((p) => ({
       id: p.id,
       name: p.name,
       wishlist: p.wishlist ?? null,
+      email: p.email ?? null,
+      notifiedAt: p.notified_at ?? null,
       createdAt: p.created_at,
     })),
     exclusions,
@@ -235,9 +283,14 @@ async function patchGroup(request, env, group) {
   if ('description' in body) {
     fields.description = optionalText(body.description, 'Description', LIMITS.description);
   }
+  if ('organizerEmail' in body) fields.organizer_email = optionalEmail(body.organizerEmail, 'Your email');
+  if ('drawDate' in body) {
+    if (group.status !== 'open') throw new HttpError(409, 'Names are already drawn; reset the draw to schedule a new one');
+    fields.draw_at = optionalFutureDate(body.drawDate, 'Draw date');
+  }
   if (Object.keys(fields).length === 0) throw new HttpError(400, 'Nothing to update');
   const updated = await db.updateGroup(env.DB, group.id, fields);
-  return json({ group: publicGroup(updated) });
+  return json({ group: publicGroup(env, updated, { organizerEmail: updated.organizer_email ?? null }) });
 }
 
 async function removeParticipant(env, group, pid) {
@@ -261,14 +314,18 @@ async function putExclusions(request, env, group) {
   return json({ exclusions });
 }
 
-async function drawNames(env, group) {
+/**
+ * The draw itself, shared by the organizer's button and the hourly cron.
+ * Throws HttpError 409 (not open / too few people / set changed while drawing)
+ * or a 422 (ValidationError from checkExclusionLoad, or HttpError when the
+ * exclusions make a draw impossible). Returns the updated group row.
+ */
+async function performDraw(env, group, participantIds, exclusions) {
   if (group.status !== 'open') throw new HttpError(409, 'Names have already been drawn');
-  const ids = await db.listParticipantIds(env.DB, group.id);
-  if (ids.length < 3) throw new HttpError(409, 'At least 3 participants are needed to draw');
-  const exclusions = await db.getExclusions(env.DB, group.id);
+  if (participantIds.length < 3) throw new HttpError(409, 'At least 3 participants are needed to draw');
   // Participants may have left since the exclusions were saved: re-check the load.
-  checkExclusionLoad(ids, exclusions);
-  const assignments = draw(ids, exclusions);
+  checkExclusionLoad(participantIds, exclusions);
+  const assignments = draw(participantIds, exclusions);
   if (!assignments) {
     throw new HttpError(422, 'These exclusions make a draw impossible; remove some and try again');
   }
@@ -277,12 +334,58 @@ async function drawNames(env, group) {
     if (updated && updated.status === 'drawn') throw new HttpError(409, 'Names have already been drawn');
     throw new HttpError(409, 'Participants changed while drawing; please check the list and draw again');
   }
-  return json({ group: publicGroup(updated) });
+  return updated;
+}
+
+/**
+ * After a draw: email every participant who left an address a fresh personal
+ * link (new token, hash stored in email_token_hash), then tell the organizer
+ * how many were reached. Nothing here reveals who drew whom. Never throws.
+ */
+async function notifyDraw(env, group) {
+  if (!mail.emailEnabled(env)) return;
+  try {
+    // The group may have been reset in the meantime; then there is nothing to announce.
+    const fresh = await db.getGroup(env.DB, group.id);
+    if (!fresh || fresh.status !== 'drawn') return;
+    const base = mail.publicUrl(env);
+    const [recipients, total] = await Promise.all([
+      db.listParticipantsWithEmail(env.DB, fresh.id),
+      db.countParticipants(env.DB, fresh.id),
+    ]);
+    let emailed = 0;
+    for (const p of recipients) {
+      const token = randomToken();
+      await db.setEmailTokenHash(env.DB, fresh.id, p.id, await sha256Hex(token));
+      const msg = mail.drawEmail({ base, group: fresh, participant: p, token });
+      if (await mail.sendMail(env, { to: p.email, ...msg })) {
+        emailed++;
+        await db.markNotified(env.DB, fresh.id, p.id, db.nowIso());
+      }
+    }
+    if (fresh.organizer_email) {
+      const msg = mail.drawSummaryEmail({ group: fresh, emailed, total });
+      await mail.sendMail(env, { to: fresh.organizer_email, ...msg });
+    }
+    console.log(`Draw notifications for group ${fresh.id}: ${emailed} of ${total} emailed`);
+  } catch (e) {
+    console.error(`Draw notifications for group ${group.id} failed`, e);
+  }
+}
+
+async function drawNames(env, group, ctx) {
+  const [ids, exclusions] = await Promise.all([
+    db.listParticipantIds(env.DB, group.id),
+    db.getExclusions(env.DB, group.id),
+  ]);
+  const updated = await performDraw(env, group, ids, exclusions);
+  await background(ctx, notifyDraw(env, updated));
+  return json({ group: publicGroup(env, updated) });
 }
 
 async function resetDraw(env, group) {
   const updated = await db.resetDraw(env.DB, group.id);
-  return json({ group: publicGroup(updated) });
+  return json({ group: publicGroup(env, updated) });
 }
 
 async function deleteGroup(env, group) {
@@ -294,16 +397,17 @@ async function me(env, group, p) {
   let giftee = null;
   if (group.status === 'drawn' && p.giftee_id) {
     const g = await db.getParticipantById(env.DB, group.id, p.giftee_id);
-    if (g) giftee = meView(g);
+    if (g) giftee = gifteeView(g);
   }
   const exclusionCount = await db.countExclusions(env.DB, group.id);
-  return json({ group: publicGroup(group, { exclusionCount }), me: meView(p), giftee });
+  return json({ group: publicGroup(env, group, { exclusionCount }), me: meView(p), giftee });
 }
 
 async function patchMe(request, env, group, p) {
   const body = await readJsonBody(request);
   const fields = {};
   if ('wishlist' in body) fields.wishlist = optionalText(body.wishlist, 'Wishlist', LIMITS.wishlist);
+  if ('email' in body) fields.email = optionalEmail(body.email, 'Email');
   if ('name' in body) {
     const name = singleLine(body.name, 'Name', LIMITS.participantName, true);
     const key = nameKey(name);
@@ -373,7 +477,7 @@ async function postMyMessage(request, env, group, p) {
 
 // ---------- router ----------
 
-async function routeApi(request, env) {
+async function routeApi(request, env, ctx) {
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
   const parts = url.pathname.split('/').filter(Boolean); // ['api', 'groups', ...]
@@ -388,11 +492,17 @@ async function routeApi(request, env) {
     });
   }
 
+  // GET /api/config
+  if (parts[1] === 'config' && parts.length === 2) {
+    if (method === 'GET') return getConfig(env);
+    throw new HttpError(405, 'Method not allowed');
+  }
+
   if (parts[1] !== 'groups') throw new HttpError(404, 'Not found');
 
   // POST /api/groups
   if (parts.length === 2) {
-    if (method === 'POST') return createGroup(request, env);
+    if (method === 'POST') return createGroup(request, env, ctx);
     throw new HttpError(405, 'Method not allowed');
   }
 
@@ -417,7 +527,7 @@ async function routeApi(request, env) {
   const [seg, sub, sub2] = rest;
 
   if (seg === 'participants') {
-    if (rest.length === 1 && method === 'POST') return joinGroup(request, env, group);
+    if (rest.length === 1 && method === 'POST') return joinGroup(request, env, group, ctx);
     if (rest.length === 2 && method === 'DELETE') {
       await requireAdmin(request, group);
       return removeParticipant(env, group, sub);
@@ -438,7 +548,7 @@ async function routeApi(request, env) {
       case 'draw':
         if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
         await requireAdmin(request, group);
-        return drawNames(env, group);
+        return drawNames(env, group, ctx);
       case 'reset':
         if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
         await requireAdmin(request, group);
@@ -464,7 +574,45 @@ async function routeApi(request, env) {
   throw new HttpError(404, 'Not found');
 }
 
-// ---------- retention sweep (cron trigger, see wrangler.jsonc) ----------
+// ---------- cron: automatic draw + retention sweep (see wrangler.jsonc) ----------
+
+/**
+ * Draw every open group whose scheduled day (UTC) has arrived. Groups with
+ * fewer than 3 people are left alone and retried next hour. When the
+ * exclusions make a draw impossible the schedule is cancelled (draw_at = NULL)
+ * and the organizer is told, so this does not repeat every hour.
+ */
+async function autoDraw(env) {
+  const today = todayUtc();
+  const due = await db.listGroupsDueForDraw(env.DB, today);
+  for (const group of due) {
+    try {
+      const [ids, exclusions] = await Promise.all([
+        db.listParticipantIds(env.DB, group.id),
+        db.getExclusions(env.DB, group.id),
+      ]);
+      if (ids.length < 3) {
+        console.log(`Auto draw: group ${group.id} has ${ids.length} participant(s), waiting`);
+        continue;
+      }
+      const updated = await performDraw(env, group, ids, exclusions);
+      console.log(`Auto draw: group ${group.id} drawn`);
+      await notifyDraw(env, updated);
+    } catch (e) {
+      if (e && e.status === 422) {
+        const cancelled = await db.cancelAutoDraw(env.DB, group.id);
+        console.warn(`Auto draw: group ${group.id} cancelled: ${e.message}`);
+        if (cancelled && cancelled.organizer_email && mail.emailEnabled(env)) {
+          const msg = mail.autoDrawCancelledEmail({ group: cancelled, reason: e.message });
+          await mail.sendMail(env, { to: cancelled.organizer_email, ...msg });
+        }
+      } else {
+        // 409 (set changed under us / drawn concurrently) or an unexpected error: retry next hour.
+        console.error(`Auto draw: group ${group.id} skipped: ${e?.message || e}`);
+      }
+    }
+  }
+}
 
 async function purgeExpired(env) {
   const days = Number(env.RETENTION_DAYS) > 0 ? Number(env.RETENTION_DAYS) : DEFAULT_RETENTION_DAYS;
@@ -486,9 +634,9 @@ function basePath(env) {
   return `/${raw.replace(/^\/+|\/+$/g, '')}`;
 }
 
-async function handleApi(request, env) {
+async function handleApi(request, env, ctx) {
   try {
-    return await routeApi(request, env);
+    return await routeApi(request, env, ctx);
   } catch (e) {
     if (e instanceof HttpError) return error(e.status, e.message);
     if (e instanceof ValidationError) return error(e.status || 400, e.message);
@@ -497,9 +645,9 @@ async function handleApi(request, env) {
   }
 }
 
-async function serveApp(request, env, base) {
+async function serveApp(request, env, ctx, base) {
   const url = new URL(request.url);
-  if (url.pathname === '/api' || url.pathname.startsWith('/api/')) return handleApi(request, env);
+  if (url.pathname === '/api' || url.pathname.startsWith('/api/')) return handleApi(request, env, ctx);
   const res = await env.ASSETS.fetch(request);
   if (!base) return rewriteShell(res, url.origin, '');
   const location = res.headers.get('Location');
@@ -532,10 +680,10 @@ function rewriteShell(res, origin, base) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const base = basePath(env);
-    if (!base) return serveApp(request, env, '');
+    if (!base) return serveApp(request, env, ctx, '');
 
     if (url.pathname === base) {
       return Response.redirect(`${url.origin}${base}/${url.search}`, 301);
@@ -543,15 +691,22 @@ export default {
     if (url.pathname.startsWith(`${base}/`)) {
       const inner = new URL(request.url);
       inner.pathname = url.pathname.slice(base.length);
-      return serveApp(new Request(inner, request), env, base);
+      return serveApp(new Request(inner, request), env, ctx, base);
     }
     // Root mode for the Worker's own hostnames; anything else on a shared domain
     // that is outside the prefix belongs to the site behind it.
     const own = url.hostname.endsWith('.workers.dev') || url.hostname === 'localhost' || url.hostname === '127.0.0.1';
-    return own ? serveApp(request, env, '') : fetch(request);
+    return own ? serveApp(request, env, ctx, '') : fetch(request);
   },
 
+  // Hourly: scheduled draws first, then the (cheap) retention sweep. One
+  // failing must not stop the other.
   async scheduled(_event, env, ctx) {
-    ctx.waitUntil(purgeExpired(env));
+    ctx.waitUntil(
+      (async () => {
+        await autoDraw(env).catch((e) => console.error('Auto draw failed', e));
+        await purgeExpired(env).catch((e) => console.error('Retention sweep failed', e));
+      })(),
+    );
   },
 };

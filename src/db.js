@@ -15,15 +15,26 @@ export async function getGroup(db, id) {
 export async function createGroup(db, g) {
   await db
     .prepare(
-      `INSERT INTO groups (id, name, budget, exchange_date, description, admin_token_hash, status, created_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7)`,
+      `INSERT INTO groups (id, name, budget, exchange_date, description, admin_token_hash, status, created_at,
+                           organizer_email, draw_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?8, ?9)`,
     )
-    .bind(g.id, g.name, g.budget, g.exchangeDate, g.description, g.adminTokenHash, g.createdAt)
+    .bind(
+      g.id,
+      g.name,
+      g.budget,
+      g.exchangeDate,
+      g.description,
+      g.adminTokenHash,
+      g.createdAt,
+      g.organizerEmail ?? null,
+      g.drawAt ?? null,
+    )
     .run();
   return getGroup(db, g.id);
 }
 
-/** fields: subset of {name, budget, exchange_date, description} (DB column names). */
+/** fields: subset of {name, budget, exchange_date, description, organizer_email, draw_at} (DB column names). */
 export async function updateGroup(db, id, fields) {
   const cols = Object.keys(fields);
   if (cols.length === 0) return getGroup(db, id);
@@ -65,7 +76,8 @@ export async function listParticipantsPublic(db, groupId) {
 export async function listParticipantsAdmin(db, groupId) {
   const { results } = await db
     .prepare(
-      'SELECT id, name, wishlist, created_at FROM participants WHERE group_id = ?1 ORDER BY created_at, id',
+      `SELECT id, name, wishlist, email, notified_at, created_at FROM participants
+       WHERE group_id = ?1 ORDER BY created_at, id`,
     )
     .bind(groupId)
     .all();
@@ -97,11 +109,11 @@ export async function findParticipantByNameKey(db, groupId, nameKey) {
 export async function createParticipant(db, p) {
   const res = await db
     .prepare(
-      `INSERT INTO participants (id, group_id, name, name_key, wishlist, token_hash, created_at)
-       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+      `INSERT INTO participants (id, group_id, name, name_key, wishlist, token_hash, created_at, email)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
        WHERE EXISTS (SELECT 1 FROM groups WHERE id = ?2 AND status = 'open')`,
     )
-    .bind(p.id, p.groupId, p.name, p.nameKey, p.wishlist, p.tokenHash, p.createdAt)
+    .bind(p.id, p.groupId, p.name, p.nameKey, p.wishlist, p.tokenHash, p.createdAt, p.email ?? null)
     .run();
   if (!res.meta || res.meta.changes === 0) return null;
   return getParticipantById(db, p.groupId, p.id);
@@ -114,11 +126,45 @@ export async function getParticipantById(db, groupId, pid) {
     .first();
 }
 
+/**
+ * A participant is identified by the token from the join page (token_hash) or
+ * by the fresh token emailed after the draw (email_token_hash). The caller
+ * re-checks the match with a constant-time compare.
+ */
 export async function getParticipantByTokenHash(db, groupId, tokenHash) {
   return db
-    .prepare('SELECT * FROM participants WHERE group_id = ?1 AND token_hash = ?2')
+    .prepare(
+      'SELECT * FROM participants WHERE group_id = ?1 AND (token_hash = ?2 OR email_token_hash = ?2)',
+    )
     .bind(groupId, tokenHash)
     .first();
+}
+
+/** Participants who left an email (for the draw notification). */
+export async function listParticipantsWithEmail(db, groupId) {
+  const { results } = await db
+    .prepare(
+      `SELECT id, name, email FROM participants
+       WHERE group_id = ?1 AND email IS NOT NULL AND email <> '' ORDER BY created_at, id`,
+    )
+    .bind(groupId)
+    .all();
+  return results;
+}
+
+/** Store the hash of the fresh token that goes into the draw email. */
+export async function setEmailTokenHash(db, groupId, pid, hash) {
+  await db
+    .prepare('UPDATE participants SET email_token_hash = ?3 WHERE group_id = ?1 AND id = ?2')
+    .bind(groupId, pid, hash)
+    .run();
+}
+
+export async function markNotified(db, groupId, pid, at) {
+  await db
+    .prepare('UPDATE participants SET notified_at = ?3 WHERE group_id = ?1 AND id = ?2')
+    .bind(groupId, pid, at)
+    .run();
 }
 
 /** Who is gifting to `gifteeId`? */
@@ -129,7 +175,7 @@ export async function getSantaOf(db, groupId, gifteeId) {
     .first();
 }
 
-/** fields: subset of {name, name_key, wishlist}. */
+/** fields: subset of {name, name_key, wishlist, email}. */
 export async function updateParticipant(db, groupId, pid, fields) {
   const cols = Object.keys(fields);
   if (cols.length === 0) return getParticipantById(db, groupId, pid);
@@ -255,9 +301,38 @@ export async function purgeExpiredGroups(db, cutoffDate, cutoffIso, limit = 200)
 export async function resetDraw(db, groupId) {
   await db.batch([
     db.prepare('DELETE FROM messages WHERE group_id = ?1').bind(groupId),
-    db.prepare('UPDATE participants SET giftee_id = NULL WHERE group_id = ?1').bind(groupId),
+    db
+      .prepare(
+        'UPDATE participants SET giftee_id = NULL, email_token_hash = NULL, notified_at = NULL WHERE group_id = ?1',
+      )
+      .bind(groupId),
     db.prepare("UPDATE groups SET status = 'open', drawn_at = NULL WHERE id = ?1").bind(groupId),
   ]);
+  return getGroup(db, groupId);
+}
+
+// ---------- automatic draw ----------
+
+/** Open groups whose scheduled draw day (UTC) has arrived. */
+export async function listGroupsDueForDraw(db, today, limit = 200) {
+  const { results } = await db
+    .prepare(
+      `SELECT * FROM groups
+       WHERE status = 'open' AND draw_at IS NOT NULL AND draw_at <= ?1
+       ORDER BY draw_at, created_at
+       LIMIT ?2`,
+    )
+    .bind(today, limit)
+    .all();
+  return results;
+}
+
+/** Switch a group back to manual draw (used when the automatic draw cannot run). */
+export async function cancelAutoDraw(db, groupId) {
+  await db
+    .prepare("UPDATE groups SET draw_at = NULL WHERE id = ?1 AND status = 'open'")
+    .bind(groupId)
+    .run();
   return getGroup(db, groupId);
 }
 

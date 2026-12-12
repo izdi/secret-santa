@@ -26,6 +26,9 @@ persistence.
 - **Anonymous notes.** Santa and giftee can exchange messages without knowing
   who the other is.
 - **Reset / delete.** Organizer can redo the draw or remove the group entirely.
+- **Optional email.** Leave an address and get your personal link and the draw
+  result by email; the organizer can schedule the draw for a day instead of
+  pressing the button. Works without email too.
 - **Mobile first.** One primary action per screen, 44px touch targets, inline
   confirmations, native share sheet for links.
 
@@ -42,8 +45,12 @@ persistence.
 npm install
 npx wrangler d1 migrations apply secret-santa --local
 npm run dev            # http://localhost:8787/secret-santa/
-npm test               # draw algorithm and validation tests
+npm test               # draw algorithm, validation and email template tests
 ```
+
+Locally, outgoing emails are written to files under `.wrangler/tmp/` and listed
+in the dev log. To make the links in them point at your dev server, create a
+git-ignored `.dev.vars` with `PUBLIC_URL=http://localhost:8787/secret-santa`.
 
 ## Where it lives
 
@@ -65,14 +72,34 @@ npx wrangler deploy
 ```
 
 `wrangler.jsonc` also declares two [Rate Limiting](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/)
-bindings (group creation 5/min per IP, joins 20/min per IP per group) and a
-nightly cron trigger that deletes groups about `RETENTION_DAYS` (default 90)
-days after their exchange date (or creation/draw when no date is set). Static
+bindings (group creation 5/min per IP, joins 20/min per IP per group) and an
+hourly cron trigger that runs scheduled draws and deletes groups about
+`RETENTION_DAYS` (default 90) days after their exchange date (or creation/draw
+when no date is set). Static
 assets get a Content-Security-Policy and `Referrer-Policy: no-referrer` via
 `public/_headers`; the CDN `<link>`/`<script>` tags carry SRI hashes.
 
 The repo ships `wrangler.jsonc` with a placeholder `database_id` on purpose so
 no account-specific values are committed.
+
+## Email notifications
+
+Email is optional and uses [Cloudflare Email Sending](https://developers.cloudflare.com/email-service/email-sending/)
+(the `send_email` binding `EMAIL` in `wrangler.jsonc`, plus `vars.EMAIL_FROM`
+and `vars.PUBLIC_URL`). When enabled, people who leave an address get their
+personal link right after joining and a fresh link when names are drawn; the
+organizer gets the organizer link and a "names are drawn" note (never the
+assignments). The organizer can also pick a day on which names are drawn
+automatically (hourly cron, UTC); groups with fewer than 3 people wait, and
+exclusions that make the draw impossible switch the group back to manual and
+tell the organizer.
+
+To turn it on: Email Sending needs the Workers Paid plan to send to arbitrary
+addresses, and the sender domain of `EMAIL_FROM` must be onboarded under
+**Compute > Email Service > Email Sending > Onboard Domain** (Cloudflare adds
+the `cf-bounce` DNS records). Without the binding (or the vars) the API reports
+`emailEnabled: false` and the app simply hides the email fields. Locally,
+`wrangler dev` writes outgoing emails to files instead of sending them.
 
 ## API
 
@@ -82,8 +109,9 @@ style guide.
 ## Privacy
 
 Only what you type is stored: group name, budget, date, description,
-participant names, wishlists and notes. Tokens are stored hashed. No emails,
-no analytics, no third-party calls at runtime besides the CDN for CSS/fonts.
+participant names, wishlists and notes, plus an email address if you choose to
+leave one (used only for the link and draw emails). Tokens are stored hashed.
+No analytics, no third-party calls at runtime besides the CDN for CSS/fonts.
 Deleting a group removes everything; groups are purged automatically about 90
 days after the exchange date.
 

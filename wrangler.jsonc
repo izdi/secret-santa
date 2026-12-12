@@ -24,10 +24,22 @@
     { "name": "CREATE_LIMITER", "namespace_id": "1001", "simple": { "limit": 5, "period": 60 } },
     { "name": "JOIN_LIMITER", "namespace_id": "1002", "simple": { "limit": 20, "period": 60 } }
   ],
-  // Nightly retention sweep (see `scheduled` in src/index.js): groups whose
-  // exchange date / creation / draw is older than RETENTION_DAYS are deleted.
-  "triggers": { "crons": ["17 4 * * *"] },
-  "vars": { "RETENTION_DAYS": "90", "BASE_PATH": "/secret-santa" },
+  // Email notifications (Cloudflare Email Sending). Optional: without this
+  // binding (or without EMAIL_FROM / PUBLIC_URL) the app hides every email field.
+  // The sender domain must be onboarded under Email Service > Email Sending.
+  "send_email": [{ "name": "EMAIL" }],
+  // Hourly cron (see `scheduled` in src/index.js): draws groups whose scheduled
+  // draw day has arrived, then the retention sweep deletes groups whose
+  // exchange date / creation / draw is older than RETENTION_DAYS.
+  "triggers": { "crons": ["7 * * * *"] },
+  "vars": {
+    "RETENTION_DAYS": "90",
+    "BASE_PATH": "/secret-santa",
+    // Sender shown in emails and the public base URL used for links in them
+    // (no trailing slash; emails sent from the cron have no request to derive it from).
+    "EMAIL_FROM": "Secret Santa <santa@gosu.team>",
+    "PUBLIC_URL": "https://gosu.team/secret-santa"
+  },
   // Where it lives: a path on the team site. The Worker strips the prefix itself
   // (BASE_PATH); on *.workers.dev / localhost it serves at the root instead.
   "routes": [{ "pattern": "gosu.team/secret-santa*", "zone_name": "gosu.team" }],

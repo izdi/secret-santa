@@ -1,6 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ValidationError, checkExclusionLoad, cleanText, nameKey, singleLine } from '../src/validate.js';
+import {
+  ValidationError,
+  checkExclusionLoad,
+  cleanText,
+  nameKey,
+  optionalEmail,
+  optionalFutureDate,
+  singleLine,
+  todayUtc,
+} from '../src/validate.js';
 
 test('cleanText strips zero-width and bidi format characters and normalizes NFC', () => {
   assert.equal(singleLine('Alice​', 'Name', 40, true), 'Alice');
@@ -50,4 +59,32 @@ test('checkExclusionLoad rejects sets that would reveal the draw', () => {
     (e) => e instanceof ValidationError && e.status === 422);
   // 3 people: any exclusion makes the draw impossible
   assert.throws(() => checkExclusionLoad(['a', 'b', 'c'], [{ aId: 'a', bId: 'b' }]), ValidationError);
+});
+
+test('optionalEmail trims, lower-cases and rejects things that are not addresses', () => {
+  assert.equal(optionalEmail(undefined), null);
+  assert.equal(optionalEmail(null), null);
+  assert.equal(optionalEmail(''), null);
+  assert.equal(optionalEmail('   '), null);
+  assert.equal(optionalEmail('  Santa@Example.COM '), 'santa@example.com');
+  assert.equal(optionalEmail('first.last+tag@sub.example.org'), 'first.last+tag@sub.example.org');
+  for (const bad of ['santa', 'santa@', '@example.com', 'santa@example', 'san ta@example.com', 'a@b@c.com']) {
+    assert.throws(() => optionalEmail(bad), (e) => e instanceof ValidationError && e.status === 400, bad);
+  }
+  assert.throws(() => optionalEmail(`${'a'.repeat(250)}@example.com`), ValidationError);
+  assert.throws(() => optionalEmail(42), ValidationError);
+});
+
+test('optionalFutureDate accepts today or later (UTC) and rejects the past', () => {
+  const today = '2026-12-12';
+  assert.equal(optionalFutureDate(undefined, 'Draw date', today), null);
+  assert.equal(optionalFutureDate('', 'Draw date', today), null);
+  assert.equal(optionalFutureDate('2026-12-12', 'Draw date', today), '2026-12-12');
+  assert.equal(optionalFutureDate('2026-12-24', 'Draw date', today), '2026-12-24');
+  assert.throws(() => optionalFutureDate('2026-12-11', 'Draw date', today), /cannot be in the past/);
+  assert.throws(() => optionalFutureDate('2026-13-01', 'Draw date', today), /month is invalid/);
+  assert.throws(() => optionalFutureDate('24/12/2026', 'Draw date', today), /YYYY-MM-DD/);
+  // default `today` is the real UTC date
+  assert.equal(optionalFutureDate(todayUtc()), todayUtc());
+  assert.throws(() => optionalFutureDate('2000-01-01'), /cannot be in the past/);
 });

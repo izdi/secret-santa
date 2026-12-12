@@ -20,12 +20,16 @@ export const LIMITS = Object.freeze({
   maxMessagesPerThread: 50,
   maxExclusions: 500,
   bodyBytes: 16 * 1024,
+  email: 254,
 });
 
 const GROUP_ID_RE = /^[a-z0-9]{10}$/;
 const PARTICIPANT_ID_RE = /^[A-Za-z0-9_-]{16}$/;
 const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+// Deliberately loose: something@something.tld. Deliverability is checked by the
+// mail system, not by us; this only catches typos like a missing "@".
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // C0/C1 control characters except tab and newline.
 const CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
@@ -136,6 +140,37 @@ export function optionalDate(value, label = 'Date') {
   const daysInMonth = new Date(Date.UTC(y, mo, 0)).getUTCDate();
   if (d < 1 || d > daysInMonth) throw new ValidationError(`${label} day is invalid`);
   return s;
+}
+
+/** Today's date in UTC as YYYY-MM-DD. */
+export function todayUtc(now = new Date()) {
+  return now.toISOString().slice(0, 10);
+}
+
+/**
+ * Optional ISO date that must be today (UTC) or later; returns null for empty.
+ * `today` is injectable for tests.
+ */
+export function optionalFutureDate(value, label = 'Date', today = todayUtc()) {
+  const s = optionalDate(value, label);
+  if (s === null) return null;
+  if (s < today) throw new ValidationError(`${label} cannot be in the past`);
+  return s;
+}
+
+/**
+ * Optional email address: trimmed, lower-cased, max 254 chars, simple x@y.z
+ * check. Returns null for empty/null/undefined.
+ */
+export function optionalEmail(value, label = 'Email') {
+  if (value === undefined || value === null) return null;
+  const s = singleLine(value, label, LIMITS.email);
+  if (s === null) return null;
+  const email = s.toLowerCase();
+  if (/\s/.test(email) || !EMAIL_RE.test(email)) {
+    throw new ValidationError(`${label} does not look like an email address`);
+  }
+  return email;
 }
 
 export function isGroupId(value) {

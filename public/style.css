@@ -646,3 +646,7 @@ textarea.form-control { min-height: 6rem; }
   .toast-container { left: 0; right: 0; width: auto; }
   .toast.ss-toast { width: auto; max-width: none; margin: 0 auto; }
 }
+
+/* Email: hint under optional fields, envelope next to participants who left an address */
+.form-text { color: #6c757d; font-size: .9rem; margin-top: .3rem; }
+.participant-mail { color: var(--ss-green-dark); font-size: .95em; vertical-align: -.05em; }
