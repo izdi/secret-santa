@@ -478,3 +478,138 @@ export async function markGiftOpened(db, groupId, giftId, at) {
     .run();
   return getGiftById(db, groupId, giftId);
 }
+
+// ---------- standalone gift trees ("Under the Tree" showcase) ----------
+
+export async function getGiftTree(db, id) {
+  return db.prepare('SELECT * FROM gift_trees WHERE id = ?1').bind(id).first();
+}
+
+export async function listTreeGifts(db, treeId) {
+  const { results } = await db
+    .prepare('SELECT * FROM tree_gifts WHERE tree_id = ?1 ORDER BY position, id')
+    .bind(treeId)
+    .all();
+  return results;
+}
+
+export async function getTreeGiftById(db, treeId, giftId) {
+  return db
+    .prepare('SELECT * FROM tree_gifts WHERE tree_id = ?1 AND id = ?2')
+    .bind(treeId, giftId)
+    .first();
+}
+
+export async function createGiftTree(db, tree, gifts) {
+  const stmts = [
+    db
+      .prepare(
+        `INSERT INTO gift_trees (id, title, subtitle, view_token_hash, edit_token_hash, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+      )
+      .bind(
+        tree.id,
+        tree.title,
+        tree.subtitle ?? null,
+        tree.viewTokenHash,
+        tree.editTokenHash,
+        tree.createdAt,
+        tree.updatedAt,
+      ),
+  ];
+  const ins = db.prepare(
+    `INSERT INTO tree_gifts
+       (id, tree_id, position, recipient_name, sender_name, title, message, gift_code, gift_url, wrap_style, created_at, updated_at, opened_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`,
+  );
+  gifts.forEach((g, idx) => {
+    stmts.push(
+      ins.bind(
+        g.id,
+        tree.id,
+        idx,
+        g.recipientName,
+        g.senderName ?? null,
+        g.title ?? null,
+        g.message,
+        g.giftCode ?? null,
+        g.giftUrl ?? null,
+        g.wrapStyle || 'crimson',
+        g.createdAt,
+        g.updatedAt,
+        g.openedAt ?? null,
+      ),
+    );
+  });
+  await db.batch(stmts);
+  return { tree: await getGiftTree(db, tree.id), gifts: await listTreeGifts(db, tree.id) };
+}
+
+export async function updateGiftTree(db, treeId, { title, subtitle, updatedAt }, gifts) {
+  const stmts = [
+    db
+      .prepare('UPDATE gift_trees SET title = ?2, subtitle = ?3, updated_at = ?4 WHERE id = ?1')
+      .bind(treeId, title, subtitle ?? null, updatedAt),
+    db.prepare('DELETE FROM tree_gifts WHERE tree_id = ?1').bind(treeId),
+  ];
+  const ins = db.prepare(
+    `INSERT INTO tree_gifts
+       (id, tree_id, position, recipient_name, sender_name, title, message, gift_code, gift_url, wrap_style, created_at, updated_at, opened_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`,
+  );
+  gifts.forEach((g, idx) => {
+    stmts.push(
+      ins.bind(
+        g.id,
+        treeId,
+        idx,
+        g.recipientName,
+        g.senderName ?? null,
+        g.title ?? null,
+        g.message,
+        g.giftCode ?? null,
+        g.giftUrl ?? null,
+        g.wrapStyle || 'crimson',
+        g.createdAt,
+        g.updatedAt,
+        g.openedAt ?? null,
+      ),
+    );
+  });
+  await db.batch(stmts);
+  return { tree: await getGiftTree(db, treeId), gifts: await listTreeGifts(db, treeId) };
+}
+
+export async function markTreeGiftOpened(db, treeId, giftId, at) {
+  await db
+    .prepare(
+      'UPDATE tree_gifts SET opened_at = COALESCE(opened_at, ?3) WHERE tree_id = ?1 AND id = ?2',
+    )
+    .bind(treeId, giftId, at)
+    .run();
+  return getTreeGiftById(db, treeId, giftId);
+}
+
+export async function resetGiftTreeOpened(db, treeId, updatedAt) {
+  await db.batch([
+    db.prepare('UPDATE tree_gifts SET opened_at = NULL WHERE tree_id = ?1').bind(treeId),
+    db.prepare('UPDATE gift_trees SET updated_at = ?2 WHERE id = ?1').bind(treeId, updatedAt),
+  ]);
+  return { tree: await getGiftTree(db, treeId), gifts: await listTreeGifts(db, treeId) };
+}
+
+export async function deleteGiftTree(db, treeId) {
+  await db.batch([
+    db.prepare('DELETE FROM tree_gifts WHERE tree_id = ?1').bind(treeId),
+    db.prepare('DELETE FROM gift_trees WHERE id = ?1').bind(treeId),
+  ]);
+}
+
+export async function purgeExpiredTrees(db, cutoffIso, limit = 200) {
+  const { results } = await db
+    .prepare('SELECT id FROM gift_trees WHERE updated_at < ?1 ORDER BY updated_at LIMIT ?2')
+    .bind(cutoffIso, limit)
+    .all();
+  for (const row of results) await deleteGiftTree(db, row.id);
+  return results.length;
+}

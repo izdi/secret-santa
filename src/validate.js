@@ -19,10 +19,15 @@ export const LIMITS = Object.freeze({
   giftTitle: 80,
   giftMessage: 2000,
   giftUrl: 1000,
+  giftCode: 120,
+  treeTitle: 80,
+  treeSubtitle: 160,
+  treeSender: 40,
+  maxTreeGifts: 8,
   maxParticipants: 100,
   maxMessagesPerThread: 50,
   maxExclusions: 500,
-  bodyBytes: 16 * 1024,
+  bodyBytes: 32 * 1024,
   email: 254,
 });
 
@@ -214,6 +219,34 @@ export function optionalHttpUrl(value, label = 'Gift link', max = LIMITS.giftUrl
     throw new ValidationError(`${label} must include a host name`);
   }
   return parsed.href;
+}
+
+/** Validate 1..maxTreeGifts gift items for an "Under the Tree" showcase. */
+export function treeGiftsPayload(value) {
+  if (!Array.isArray(value)) throw new ValidationError('gifts must be an array');
+  if (value.length === 0) throw new ValidationError('Add at least one gift');
+  if (value.length > LIMITS.maxTreeGifts) {
+    throw new ValidationError(`At most ${LIMITS.maxTreeGifts} gifts per showcase`);
+  }
+  return value.map((item, idx) => {
+    if (!item || typeof item !== 'object') {
+      throw new ValidationError(`Gift #${idx + 1} must be an object`);
+    }
+    const label = `Gift #${idx + 1}`;
+    const id = item.id !== undefined && item.id !== null && item.id !== ''
+      ? (isParticipantId(item.id) ? item.id : (() => { throw new ValidationError(`${label} id is invalid`); })())
+      : null;
+    return {
+      id,
+      recipientName: singleLine(item.recipientName, `${label} recipient name`, LIMITS.participantName, true),
+      senderName: singleLine(item.senderName, `${label} sender name`, LIMITS.treeSender, false),
+      title: singleLine(item.title, `${label} title`, LIMITS.giftTitle, false),
+      message: requiredText(item.message, `${label} message`, LIMITS.giftMessage),
+      giftCode: singleLine(item.giftCode, `${label} gift code`, LIMITS.giftCode, false),
+      giftUrl: optionalHttpUrl(item.giftUrl, `${label} link`, LIMITS.giftUrl),
+      wrapStyle: wrapStyle(item.wrapStyle),
+    };
+  });
 }
 
 export function isGroupId(value) {

@@ -11,6 +11,7 @@ import {
   requiredEmail,
   singleLine,
   todayUtc,
+  treeGiftsPayload,
   wrapStyle,
 } from '../src/validate.js';
 
@@ -120,4 +121,35 @@ test('optionalHttpUrl allows only http(s) URLs and rejects unsafe schemes', () =
   for (const bad of ['javascript:alert(1)', 'data:text/html,hi', 'ftp://example.com/file', 'not a url', 'example.com/no-scheme']) {
     assert.throws(() => optionalHttpUrl(bad), (e) => e instanceof ValidationError && e.status === 400, bad);
   }
+});
+
+test('treeGiftsPayload validates 1..8 standalone gifts and optional sender/code/url', () => {
+  const out = treeGiftsPayload([
+    {
+      recipientName: '  Nina  ',
+      senderName: 'Santa',
+      title: 'Cozy surprise',
+      message: 'Merry Christmas!',
+      giftCode: 'XMAS-2026-9999',
+      giftUrl: 'https://example.com/voucher',
+      wrapStyle: 'emerald',
+    },
+    {
+      recipientName: 'Alex',
+      message: 'Enjoy!',
+    },
+  ]);
+  assert.equal(out.length, 2);
+  assert.equal(out[0].recipientName, 'Nina');
+  assert.equal(out[0].senderName, 'Santa');
+  assert.equal(out[0].giftCode, 'XMAS-2026-9999');
+  assert.equal(out[0].giftUrl, 'https://example.com/voucher');
+  assert.equal(out[0].wrapStyle, 'emerald');
+  assert.equal(out[1].senderName, null);
+  assert.equal(out[1].wrapStyle, 'crimson');
+
+  assert.throws(() => treeGiftsPayload([]), ValidationError);
+  assert.throws(() => treeGiftsPayload(Array.from({ length: 9 }, (_, i) => ({ recipientName: `P${i}`, message: 'Hi' }))), ValidationError);
+  assert.throws(() => treeGiftsPayload([{ recipientName: '', message: 'Hi' }]), ValidationError);
+  assert.throws(() => treeGiftsPayload([{ recipientName: 'Nina', message: 'Hi', giftUrl: 'javascript:alert(1)' }]), ValidationError);
 });

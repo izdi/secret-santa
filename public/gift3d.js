@@ -388,7 +388,7 @@ function createRibbonTexture(THREE, theme) {
   return tex;
 }
 
-function createGiftTagTexture(THREE, recipientName, groupName) {
+function createGiftTagTexture(THREE, recipientName, groupName, senderName) {
   const w = 512;
   const h = 320;
   const c = document.createElement('canvas');
@@ -439,17 +439,17 @@ function createGiftTagTexture(THREE, recipientName, groupName) {
   ctx.arc(w - 58, 60, 5, 0, Math.PI * 2);
   ctx.fill();
 
-  // Text: "For" + recipient name + "From: Secret Santa"
+  // Text: "FOR" + recipient name + customizable "From ..." signature
   const safeName = String(recipientName || 'You').slice(0, 28);
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
   ctx.fillStyle = '#1f5c37';
   ctx.font = 'bold 28px Georgia, serif';
-  ctx.fillText('FOR', w / 2 + 16, 88);
+  ctx.fillText('FOR', w / 2 + 16, 86);
 
   // Auto-fit recipient name
-  let fontSize = 58;
+  let fontSize = 62;
   ctx.font = `bold ${fontSize}px "Cabin Sketch", Georgia, serif`;
   while (ctx.measureText(safeName).width > w - 150 && fontSize > 28) {
     fontSize -= 3;
@@ -466,9 +466,14 @@ function createGiftTagTexture(THREE, recipientName, groupName) {
   ctx.lineTo(w - 86, 206);
   ctx.stroke();
 
+  let fromLine = 'From your Secret Santa';
+  if (senderName !== undefined) {
+    const trimmed = String(senderName || '').trim();
+    fromLine = trimmed ? `From ${trimmed.slice(0, 28)}` : 'Open me!';
+  }
   ctx.fillStyle = '#4a3d2b';
   ctx.font = 'italic 24px Georgia, serif';
-  ctx.fillText('From your Secret Santa', w / 2 + 16, 240);
+  ctx.fillText(fromLine, w / 2 + 16, 240);
 
   if (groupName) {
     ctx.fillStyle = '#7a6a53';
@@ -729,7 +734,7 @@ async function mountWebGLGift(container, opts) {
   if (document.fonts && document.fonts.ready) {
     await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 250))]);
   }
-  const tagTex = trackTex(createGiftTagTexture(THREE, opts.recipientName, opts.groupName));
+  const tagTex = trackTex(createGiftTagTexture(THREE, opts.recipientName, opts.groupName, opts.senderName));
   const glowTex = trackTex(createGlowTexture(THREE, theme.glow, false));
   const starGlowTex = trackTex(createGlowTexture(THREE, theme.glow, true));
   const beamTex = trackTex(createBeamTexture(THREE, theme.glow));
@@ -1784,5 +1789,310 @@ export async function mountGift3D(container, opts = {}) {
   } catch (err) {
     console.warn('WebGL 3D gift unavailable, using CSS 3D fallback:', err);
     return mountCss3DGift(container, opts);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Box 3D Shelf Renderer (for iPad "Under the Tree" Showcase)
+// Uses ONE single shared WebGLRenderer blitted onto each card's 2D canvas so
+// even 8 boxes side-by-side stay smooth on iPad Safari with zero context limits.
+// ---------------------------------------------------------------------------
+export async function mountGiftShelf3D(items) {
+  if (!Array.isArray(items) || items.length === 0) return { engine: 'none', destroy() {} };
+  try {
+    const THREE = await import(THREE_CDN);
+    if (document.fonts && document.fonts.ready) {
+      await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 250))]);
+    }
+    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const RW_PX = 420;
+    const RH_PX = 360;
+
+    const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(dpr);
+    renderer.setSize(RW_PX, RH_PX, false);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.15;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+    const camera = new THREE.PerspectiveCamera(35, RW_PX / RH_PX, 0.1, 40);
+    camera.position.set(0, 2.55, 6.2);
+    camera.lookAt(0, 1.0, 0);
+
+    const disposableGeos = [];
+    const disposableMats = [];
+    const disposableTexs = [];
+    const trackGeo = (g) => (disposableGeos.push(g), g);
+    const trackMat = (m) => (disposableMats.push(m), m);
+    const trackTex = (t) => (disposableTexs.push(t), t);
+
+    // Shared geometries across all boxes on the shelf
+    const snowTex = trackTex(createSnowPedestalTexture(THREE));
+    const snowMat = trackMat(new THREE.MeshBasicMaterial({ map: snowTex, transparent: true, depthWrite: false }));
+    const goldTrimMat = trackMat(new THREE.MeshStandardMaterial({ color: '#e8b948', roughness: 0.25, metalness: 0.65 }));
+
+    const pedestalGeo = trackGeo(new THREE.CircleGeometry(3.0, 40));
+    const bodyGeo = trackGeo(new THREE.BoxGeometry(2.15, 1.75, 2.15));
+    const lidGeo = trackGeo(new THREE.BoxGeometry(2.31, 0.42, 2.31));
+    const strapZGeo = trackGeo(new THREE.BoxGeometry(0.34, 1.76, 2.18));
+    const strapXGeo = trackGeo(new THREE.BoxGeometry(2.18, 1.76, 0.34));
+    const lidStrapZGeo = trackGeo(new THREE.BoxGeometry(0.34, 0.44, 2.34));
+    const lidStrapXGeo = trackGeo(new THREE.BoxGeometry(2.34, 0.44, 0.34));
+    const outerLoopGeo = trackGeo(buildBowLoopGeometry(THREE, { length: 0.86, height: 0.54, width: 0.3, thickness: 0.026 }));
+    const innerLoopGeo = trackGeo(buildBowLoopGeometry(THREE, { length: 0.60, height: 0.42, width: 0.24, thickness: 0.022 }));
+    const tailGeo = trackGeo(buildBowTailGeometry(THREE, { length: 0.94, width: 0.24 }));
+    const knotGeo = trackGeo(new THREE.SphereGeometry(0.18, 18, 14));
+    const topCordGeo = trackGeo(new THREE.CylinderGeometry(0.012, 0.012, 1.24, 8));
+    const dropCordGeo = trackGeo(new THREE.CylinderGeometry(0.011, 0.011, 0.40, 8));
+    const tagGeo = trackGeo(new THREE.BoxGeometry(0.96, 0.58, 0.022));
+
+    // Cache wrapping/ribbon materials per wrapStyle
+    const themeMats = new Map();
+    function getThemeMats(styleId) {
+      const theme = getWrapTheme(styleId);
+      if (themeMats.has(theme.id)) return themeMats.get(theme.id);
+      const { map, bumpMap } = createWrappingTextures(THREE, theme);
+      trackTex(map);
+      trackTex(bumpMap);
+      const ribbonTex = trackTex(createRibbonTexture(THREE, theme));
+      const glowTex = trackTex(createGlowTexture(THREE, theme.glow, false));
+      const paperMat = trackMat(new THREE.MeshStandardMaterial({
+        map,
+        bumpMap,
+        bumpScale: 0.018,
+        roughness: 0.55,
+        metalness: 0.06,
+      }));
+      const ribbonMat = trackMat(new THREE.MeshStandardMaterial({
+        map: ribbonTex,
+        roughness: theme.ribbonRough,
+        metalness: theme.ribbonMetal,
+        side: THREE.DoubleSide,
+      }));
+      const entry = { theme, paperMat, ribbonMat, glowTex };
+      themeMats.set(theme.id, entry);
+      return entry;
+    }
+
+    const entries = items.map((item, idx) => {
+      const canvas = document.createElement('canvas');
+      canvas.className = 'tree-box-canvas';
+      canvas.width = Math.round(RW_PX * dpr);
+      canvas.height = Math.round(RH_PX * dpr);
+      canvas.setAttribute('aria-hidden', 'true');
+      item.host.replaceChildren(canvas);
+      const ctx2d = canvas.getContext('2d');
+
+      const { theme, paperMat, ribbonMat, glowTex } = getThemeMats(item.wrapStyle);
+      const scene = new THREE.Scene();
+
+      scene.add(new THREE.HemisphereLight('#fff5e4', '#1d3666', 0.95));
+      const key = new THREE.DirectionalLight('#fff2d6', 2.0);
+      key.position.set(4.5, 7.2, 5.2);
+      scene.add(key);
+      const rim = new THREE.DirectionalLight('#8ac3ff', 1.25);
+      rim.position.set(-5.0, 4.0, -4.4);
+      scene.add(rim);
+      const fill = new THREE.PointLight('#ffcf78', 1.15, 14);
+      fill.position.set(-2.2, 2.2, 3.6);
+      scene.add(fill);
+
+      const turntable = new THREE.Group();
+      scene.add(turntable);
+
+      const pedestal = new THREE.Mesh(pedestalGeo, snowMat);
+      pedestal.rotation.x = -Math.PI / 2;
+      pedestal.position.y = -0.02;
+      turntable.add(pedestal);
+
+      const root = new THREE.Group();
+      turntable.add(root);
+
+      const body = new THREE.Mesh(bodyGeo, paperMat);
+      body.position.y = 1.75 / 2;
+      root.add(body);
+
+      const strapZ = new THREE.Mesh(strapZGeo, ribbonMat);
+      strapZ.position.y = 1.75 / 2;
+      const strapX = new THREE.Mesh(strapXGeo, ribbonMat);
+      strapX.position.y = 1.75 / 2;
+      root.add(strapZ, strapX);
+
+      const lidGroup = new THREE.Group();
+      lidGroup.position.y = 1.62;
+      root.add(lidGroup);
+
+      const lid = new THREE.Mesh(lidGeo, paperMat);
+      const lStrapZ = new THREE.Mesh(lidStrapZGeo, ribbonMat);
+      const lStrapX = new THREE.Mesh(lidStrapXGeo, ribbonMat);
+      lidGroup.add(lid, lStrapZ, lStrapX);
+
+      // Sculpted satin bow
+      const bow = new THREE.Group();
+      bow.position.y = 0.22;
+      for (let i = 0; i < 4; i++) {
+        const l1 = new THREE.Mesh(outerLoopGeo, ribbonMat);
+        l1.rotation.y = (i * Math.PI) / 2 + Math.PI / 4;
+        const l2 = new THREE.Mesh(innerLoopGeo, ribbonMat);
+        l2.rotation.y = (i * Math.PI) / 2;
+        l2.position.y = 0.03;
+        bow.add(l1, l2);
+      }
+      const t1 = new THREE.Mesh(tailGeo, ribbonMat);
+      t1.position.y = 0.04;
+      t1.rotation.y = 0.52;
+      const t2 = new THREE.Mesh(tailGeo, ribbonMat);
+      t2.position.y = 0.04;
+      t2.rotation.y = Math.PI + 0.42;
+      const knot = new THREE.Mesh(knotGeo, ribbonMat);
+      knot.scale.set(1.08, 0.72, 1.08);
+      knot.position.y = 0.11;
+      bow.add(t1, t2, knot);
+      lidGroup.add(bow);
+
+      // Dangling personalized gift tag
+      const tagPivot = new THREE.Group();
+      tagPivot.position.set(0.42, 0.24, 1.18);
+      const topCord = new THREE.Mesh(topCordGeo, goldTrimMat);
+      topCord.position.set(-0.21, 0.03, -0.58);
+      topCord.rotation.set(Math.PI / 2, 0, -0.34);
+      const dropCord = new THREE.Mesh(dropCordGeo, goldTrimMat);
+      dropCord.position.set(0.04, -0.17, 0.07);
+      dropCord.rotation.set(0.28, 0, -0.16);
+      const tagTex = trackTex(createGiftTagTexture(THREE, item.recipientName, null, item.senderName ?? null));
+      const tagFront = trackMat(new THREE.MeshStandardMaterial({ map: tagTex, roughness: 0.6 }));
+      const tagBack = trackMat(new THREE.MeshStandardMaterial({ color: '#faf0da', roughness: 0.75 }));
+      const tagCard = new THREE.Mesh(tagGeo, [tagBack, tagBack, tagBack, tagBack, tagFront, tagBack]);
+      tagCard.position.set(0.32, -0.50, 0.14);
+      tagCard.rotation.set(-0.08, 0.18, -0.22);
+      tagPivot.add(topCord, dropCord, tagCard);
+      lidGroup.add(tagPivot);
+
+      // Subtle floating sparkles behind each box
+      const sparkles = [];
+      for (let s = 0; s < 6; s++) {
+        const smat = trackMat(new THREE.SpriteMaterial({
+          map: glowTex,
+          color: s % 2 === 0 ? '#ffe599' : '#b2daff',
+          transparent: true,
+          opacity: 0.28 + (s % 3) * 0.1,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        }));
+        const sp = new THREE.Sprite(smat);
+        const ang = (s / 6) * Math.PI * 2 + idx;
+        const rad = 1.65 + (s % 3) * 0.25;
+        sp.position.set(Math.cos(ang) * rad, 0.6 + (s % 4) * 0.55, Math.sin(ang) * rad - 0.5);
+        const sc = 0.22 + (s % 3) * 0.08;
+        sp.scale.set(sc, sc, 1);
+        scene.add(sp);
+        sparkles.push({ sp, ang, rad, baseY: sp.position.y, phase: s * 1.3 + idx });
+      }
+
+      // Hover state from parent button card
+      let hovered = false;
+      const cardEl = item.host.closest('button, .tree-gift-card') || item.host;
+      const onEnter = () => { hovered = true; };
+      const onLeave = () => { hovered = false; };
+      cardEl.addEventListener('pointerenter', onEnter);
+      cardEl.addEventListener('pointerleave', onLeave);
+
+      return {
+        scene,
+        turntable,
+        root,
+        tagPivot,
+        fill,
+        sparkles,
+        ctx2d,
+        canvas,
+        phase: idx * 1.45,
+        baseRotY: idx % 2 === 0 ? -0.32 : 0.26,
+        isHovered: () => hovered,
+        cleanupListeners() {
+          cardEl.removeEventListener('pointerenter', onEnter);
+          cardEl.removeEventListener('pointerleave', onLeave);
+        },
+      };
+    });
+
+    let destroyed = false;
+    let rafId = null;
+    let totalTime = 0;
+    let lastTs = 0;
+
+    function renderFrame(dt) {
+      totalTime += dt;
+      for (const e of entries) {
+        const t = totalTime + e.phase;
+        const hov = e.isHovered() ? 1 : 0;
+        // Gentle inviting sway so the gift tag stays easy to read from across the room!
+        e.turntable.rotation.y = e.baseRotY + Math.sin(t * 0.55) * 0.26 + hov * 0.14;
+        e.turntable.rotation.x = 0.06 + hov * 0.05;
+        const targetY = Math.sin(t * 1.9) * 0.055 + hov * 0.11;
+        e.root.position.y += (targetY - e.root.position.y) * Math.min(1, dt * 8 || 1);
+        e.tagPivot.rotation.z = Math.sin(t * 2.3) * 0.06;
+        e.fill.position.x = Math.cos(t * 0.65) * 3.0;
+        e.fill.position.z = Math.sin(t * 0.65) * 3.0 + 1.2;
+        for (const sk of e.sparkles) {
+          sk.sp.position.y = sk.baseY + Math.sin(t * 1.2 + sk.phase) * 0.18;
+        }
+        renderer.render(e.scene, camera);
+        e.ctx2d.clearRect(0, 0, e.canvas.width, e.canvas.height);
+        e.ctx2d.drawImage(renderer.domElement, 0, 0, e.canvas.width, e.canvas.height);
+      }
+    }
+
+    function loop(ts) {
+      if (destroyed) return;
+      rafId = requestAnimationFrame(loop);
+      const dt = lastTs ? Math.min(0.05, (ts - lastTs) / 1000) : 0.016;
+      lastTs = ts;
+      if (document.visibilityState === 'hidden') return;
+      renderFrame(dt);
+    }
+
+    if (reduceMotion) {
+      renderFrame(0.016);
+    } else {
+      rafId = requestAnimationFrame(loop);
+    }
+
+    return {
+      engine: 'webgl',
+      destroy() {
+        destroyed = true;
+        if (rafId) cancelAnimationFrame(rafId);
+        entries.forEach((e) => e.cleanupListeners());
+        disposableGeos.forEach((g) => g.dispose());
+        disposableMats.forEach((m) => m.dispose());
+        disposableTexs.forEach((t) => t.dispose());
+        renderer.dispose();
+      },
+    };
+  } catch (err) {
+    console.warn('WebGL 3D shelf unavailable, using CSS 3D fallback:', err);
+    items.forEach((item) => {
+      const theme = getWrapTheme(item.wrapStyle);
+      const box = document.createElement('div');
+      box.className = `css3d-stage css3d-stage--${theme.id} css3d-stage--mini`;
+      const cube = document.createElement('div');
+      cube.className = 'css3d-box';
+      for (const f of ['front', 'back', 'left', 'right', 'bottom']) {
+        const face = document.createElement('div');
+        face.className = `css3d-face css3d-face--${f}`;
+        cube.append(face);
+      }
+      const lid = document.createElement('div');
+      lid.className = 'css3d-lid';
+      const bow = document.createElement('div');
+      bow.className = 'css3d-bow';
+      lid.append(bow);
+      cube.append(lid);
+      box.append(cube);
+      item.host.replaceChildren(box);
+    });
+    return { engine: 'css3d', destroy() {} };
   }
 }

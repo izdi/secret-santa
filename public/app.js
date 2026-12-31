@@ -9,6 +9,7 @@
 // Constants
 // ---------------------------------------------------------------------------
 const STORE_KEY = 'ss:groups';
+const TREES_STORE_KEY = 'ss:trees';
 const OPENED_KEY = 'ss:opened';
 const NOTES_POLL_MS = 20000;
 const ADMIN_POLL_MS = 30000;
@@ -20,6 +21,11 @@ const GROUP_NAME_MAX = 80;
 const GIFT_TITLE_MAX = 80;
 const GIFT_MESSAGE_MAX = 2000;
 const GIFT_URL_MAX = 1000;
+const GIFT_CODE_MAX = 120;
+const TREE_TITLE_MAX = 80;
+const TREE_SUBTITLE_MAX = 160;
+const TREE_SENDER_MAX = 40;
+const MAX_TREE_GIFTS = 8;
 const REPO_URL = ''; // optional: public repository link shown in the footer
 
 const WRAP_OPTIONS = [
@@ -137,6 +143,13 @@ const api = {
   resendGift: (id, token) => request('POST', `/api/groups/${enc(id)}/me/gift/resend`, { token }),
   getGift: (id, token, { preview = false } = {}) => request('GET', `/api/groups/${enc(id)}/gift${preview ? '?preview=1' : ''}`, { token }),
   openGift: (id, token) => request('POST', `/api/groups/${enc(id)}/gift/open`, { token }),
+  // standalone gift trees ("Under the Tree")
+  createTree: (body) => request('POST', '/api/trees', { body }),
+  getTree: (id, token) => request('GET', `/api/trees/${enc(id)}`, { token }),
+  putTree: (id, token, body) => request('PUT', `/api/trees/${enc(id)}`, { token, body }),
+  openTreeGift: (id, token, gid) => request('POST', `/api/trees/${enc(id)}/gifts/${enc(gid)}/open`, { token }),
+  resetTree: (id, token) => request('POST', `/api/trees/${enc(id)}/reset`, { token }),
+  deleteTree: (id, token) => request('DELETE', `/api/trees/${enc(id)}`, { token }),
 };
 
 // ---------------------------------------------------------------------------
@@ -225,6 +238,55 @@ function markOpened(key, opened) {
     if (opened) list.push(key);
     localStorage.setItem(OPENED_KEY, JSON.stringify(list.slice(-50)));
   } catch { /* ignore */ }
+}
+
+// Local storage for standalone "Under the Tree" showcases
+function loadTrees() {
+  try {
+    const list = JSON.parse(localStorage.getItem(TREES_STORE_KEY) || '[]');
+    if (!Array.isArray(list)) return [];
+    return list.filter((t) => t && typeof t.treeId === 'string');
+  } catch {
+    return [];
+  }
+}
+
+function saveTrees(list) {
+  try { localStorage.setItem(TREES_STORE_KEY, JSON.stringify(list)); } catch { /* ignore */ }
+}
+
+function rememberTree(entry) {
+  const existing = loadTrees().find((t) => t.treeId === entry.treeId) || {};
+  const merged = {
+    treeId: entry.treeId,
+    title: String(entry.title || existing.title || 'Under the tree'),
+    viewToken: entry.viewToken || existing.viewToken || undefined,
+    editToken: entry.editToken || existing.editToken || undefined,
+    giftCount: entry.giftCount ?? existing.giftCount ?? undefined,
+  };
+  const rest = loadTrees().filter((t) => t.treeId !== entry.treeId);
+  rest.unshift(merged);
+  saveTrees(rest.slice(0, 30));
+}
+
+function forgetTree(treeId) {
+  saveTrees(loadTrees().filter((t) => t.treeId !== treeId));
+}
+
+function findTree(treeId) {
+  return loadTrees().find((t) => t.treeId === treeId) || null;
+}
+
+/** Lazy QR code block helper (loads public/qr.js only when needed). */
+function qrCodeSlot(text, opts = {}) {
+  const slot = h('div', { class: 'qr-slot' });
+  const qrUrl = new URL('qr.js', document.baseURI).href;
+  import(qrUrl)
+    .then((mod) => {
+      if (slot.isConnected || true) slot.replaceChildren(mod.createQrBlock(text, opts));
+    })
+    .catch(() => { /* hide cleanly if unavailable */ });
+  return slot;
 }
 
 // ---------------------------------------------------------------------------
@@ -467,6 +529,9 @@ const TOKEN_RE = '([A-Za-z0-9_-]{16,128})';
 const routes = [
   { pattern: /^\/$/i, view: homeView, keys: [] },
   { pattern: /^\/about\/?$/i, view: aboutView, keys: [] },
+  { pattern: /^\/tree\/?$/i, view: treeCreateView, keys: [] },
+  { pattern: new RegExp(`^/tree/${ID_RE}/edit/${TOKEN_RE}/?$`), view: treeEditView, keys: ['id', 'token'] },
+  { pattern: new RegExp(`^/tree/${ID_RE}/${TOKEN_RE}/?$`), view: treeDisplayView, keys: ['id', 'token'] },
   { pattern: new RegExp(`^/g/${ID_RE}/?$`, 'i'), view: joinView, keys: ['id'] },
   { pattern: new RegExp(`^/g/${ID_RE}/p/${TOKEN_RE}/?$`), view: participantView, keys: ['id', 'token'] },
   { pattern: new RegExp(`^/g/${ID_RE}/gift/${TOKEN_RE}/?$`), view: giftView, keys: ['id', 'token'] },
@@ -593,7 +658,14 @@ function homeView() {
       door('hover', pill('Step 3', 'red'), h('div', { class: 'calendar-door__num mt-2' }, '3'),
         h('h3', { class: 'calendar-door__title', text: 'Draw names' }),
         h('p', { class: 'mb-0', text: 'Press Draw and each person opens their envelope.' }))));
-  return h('div', null, create, myGroups.el, steps);
+  const treePromo = panel(
+    h('div', { class: 'd-flex flex-wrap align-items-center justify-content-between gap-3' },
+      h('div', null,
+        pill('New · No draw needed', 'gold'),
+        h('h2', { class: 'mt-2 mb-1' }, icon('tree-fill', 'me-2'), 'Gifts under the tree (iPad mode)'),
+        h('p', { class: 'mb-0 text-muted', text: 'Place 2 or more interactive 3D gift boxes on an iPad under your Christmas tree — with names on each tag, custom "From" signatures, and scannable QR codes.' })),
+      h('a', { class: 'btn btn-success btn-lg', href: withBase('/tree') }, icon('gift-fill', 'me-2'), 'Set up gifts under the tree')));
+  return h('div', null, create, myGroups.el, treePromo, steps);
 }
 
 // Returns { el, refresh }: `el` is an always-present host so the list can appear
@@ -1504,7 +1576,8 @@ async function giftView({ id, token }) {
           target: '_blank',
           rel: 'noopener noreferrer',
         }, icon('box-arrow-up-right', 'me-2'), 'Open your gift link'),
-        safeHost ? h('p', { class: 'small text-muted mt-1 mb-0', text: `Opens ${safeHost} in a new tab` }) : null) : null,
+        safeHost ? h('p', { class: 'small text-muted mt-1 mb-2', text: `Opens ${safeHost} in a new tab` }) : null,
+        qrCodeSlot(gift.giftUrl, { caption: 'Or scan with your phone', size: 156, compact: true })) : null,
       h('div', { class: 'd-flex flex-wrap justify-content-center gap-2 mt-4' },
         cardReplayBtn,
         viewerRole === 'participant'
@@ -1621,6 +1694,814 @@ async function giftView({ id, token }) {
     if (!cancelled) syncStage('opened');
   });
 
+  return root;
+}
+
+// ---------------------------------------------------------------------------
+// Views: Standalone "Under the Tree" iPad Gift Showcase
+//   /tree                    - create showcase & view saved showcases
+//   /tree/:id/edit/:token    - edit gifts, reset opened states, share QR/link
+//   /tree/:id/:token         - full-screen iPad multi-box 3D showcase
+// ---------------------------------------------------------------------------
+
+function myTreesSection() {
+  const host = h('div');
+  const list = h('div', { class: 'door-grid' });
+  const section = panel(
+    h('h2', { class: 'mb-3' }, icon('tree-fill', 'me-2'), 'My gift showcases'),
+    h('p', { class: 'text-muted small', text: 'Saved in this browser. Open the iPad display link under your tree, or edit gifts anytime.' }),
+    list);
+  const renderList = () => {
+    clear(list);
+    const items = loadTrees();
+    if (!items.length) { section.remove(); return; }
+    if (!section.isConnected) host.append(section);
+    for (const t of items) {
+      const forget = h('button', { type: 'button', class: 'btn btn-sm btn-outline-secondary btn-icon', 'aria-label': `Forget ${t.title}`, title: 'Forget this showcase' }, icon('x-lg'));
+      forget.addEventListener('click', async () => {
+        const ok = await inlineConfirm(forget, { question: 'Forget this showcase?', detail: 'Removes it from this browser only. Your links still work.', confirmText: 'Forget' });
+        if (ok) { forgetTree(t.treeId); renderList(); }
+      });
+      list.append(door('gold hover',
+        h('div', { class: 'd-flex justify-content-between align-items-start gap-2' },
+          pill(t.giftCount ? `${t.giftCount} gift${t.giftCount === 1 ? '' : 's'}` : 'Under the tree', 'gold'),
+          forget),
+        h('h3', { class: 'calendar-door__title', text: t.title }),
+        h('div', { class: 'd-grid gap-2 mt-2' },
+          t.viewToken ? h('a', { class: 'btn btn-primary', href: withBase(`/tree/${enc(t.treeId)}/${enc(t.viewToken)}`) }, icon('tablet-landscape', 'me-1'), 'Open iPad display') : null,
+          t.editToken ? h('a', { class: 'btn btn-outline-success', href: withBase(`/tree/${enc(t.treeId)}/edit/${enc(t.editToken)}`) }, icon('pencil', 'me-1'), 'Edit gifts') : null)));
+    }
+  };
+  renderList();
+  return { el: host, refresh: renderList };
+}
+
+function treeLinksCard({ tree, viewToken, editToken, isNew = false }) {
+  const viewPath = viewToken ? `/tree/${enc(tree.id)}/${enc(viewToken)}` : null;
+  const viewUrl = viewPath ? absoluteUrl(viewPath) : null;
+  const editPath = editToken ? `/tree/${enc(tree.id)}/edit/${enc(editToken)}` : null;
+  const editUrl = editPath ? absoluteUrl(editPath) : null;
+
+  const shareViewBtn = viewUrl ? h('button', { type: 'button', class: 'btn btn-outline-success w-100 mb-2' },
+    icon(navigator.share ? 'share' : 'clipboard', 'me-1'), 'Share / copy iPad link') : null;
+  if (shareViewBtn) {
+    shareViewBtn.addEventListener('click', () => shareLink(viewUrl, {
+      title: tree.title,
+      text: `Open "${tree.title}" under the Christmas tree:`,
+      copiedMessage: 'iPad showcase link copied!',
+    }));
+  }
+
+  const shareEditBtn = editUrl ? h('button', { type: 'button', class: 'btn btn-outline-secondary w-100 mb-2' },
+    icon(navigator.share ? 'share' : 'clipboard', 'me-1'), 'Save edit link') : null;
+  if (shareEditBtn) {
+    shareEditBtn.addEventListener('click', () => shareLink(editUrl, {
+      title: `Edit ${tree.title}`,
+      text: 'Private edit link for my gift showcase:',
+      copiedMessage: 'Private edit link copied!',
+    }));
+  }
+
+  return panel(
+    h('div', { class: 'd-flex align-items-center flex-wrap gap-2 mb-2' },
+      pill(isNew ? 'Ready for the tree!' : 'iPad link', 'gold'),
+      h('h2', { class: 'mb-0', text: tree.title })),
+    viewUrl ? h('div', { class: 'row g-3 align-items-center mb-3' },
+      h('div', { class: 'col-md-7' },
+        h('p', { class: 'mb-2', text: 'Open this link on your iPad (or scan the QR code with the iPad camera) and place it under the Christmas tree:' }),
+        h('a', { class: 'btn btn-primary btn-lg w-100 mb-2', href: withBase(viewPath) }, icon('tablet-landscape', 'me-2'), 'Open iPad gift display'),
+        shareViewBtn,
+        linkText(viewUrl, 'iPad display link')),
+      h('div', { class: 'col-md-5 text-center' },
+        qrCodeSlot(viewUrl, { caption: 'Scan with your iPad camera', size: 196 }))) : null,
+    isNew && editUrl ? h('div', { class: 'warning-box mt-2' },
+      h('p', { class: 'small mb-2' }, icon('key-fill', 'me-1'), h('strong', null, 'Your private edit link'), ' — keep it to change gifts or reset opened boxes later:'),
+      shareEditBtn,
+      linkText(editUrl, 'Private edit link'),
+      h('a', { class: 'btn btn-link px-0 mt-1', href: withBase(editPath) }, icon('pencil', 'me-1'), 'Go to editor')) : null);
+}
+
+function treeEditorForm({ initialTree = null, initialGifts = null, submitLabel, onSubmit }) {
+  const titleInput = h('input', {
+    type: 'text',
+    class: 'form-control form-control-lg',
+    id: 'treeTitle',
+    required: true,
+    maxlength: TREE_TITLE_MAX,
+    placeholder: 'Gifts under the tree 2026',
+  });
+  titleInput.value = initialTree ? initialTree.title : '';
+
+  const subtitleInput = h('input', {
+    type: 'text',
+    class: 'form-control',
+    id: 'treeSubtitle',
+    maxlength: TREE_SUBTITLE_MAX,
+    placeholder: 'Tap your gift box to unwrap it!',
+  });
+  subtitleInput.value = initialTree && initialTree.subtitle ? initialTree.subtitle : '';
+
+  const defaultWrapOrder = ['crimson', 'emerald', 'midnight', 'gold'];
+  let nextKey = 1;
+  const rows = [];
+  const rowsHost = h('div', { class: 'd-flex flex-column gap-3 mb-3' });
+
+  function addGiftRow(initial = {}) {
+    const rowKey = nextKey++;
+    const idx = rows.length;
+    const wrap = initial.wrapStyle || defaultWrapOrder[idx % defaultWrapOrder.length];
+    const picker = wrapStylePicker(wrap, `treeWrap_${rowKey}`);
+
+    const recipientInput = h('input', {
+      type: 'text',
+      class: 'form-control',
+      id: `tgRecip_${rowKey}`,
+      required: true,
+      maxlength: NAME_MAX,
+      placeholder: idx === 0 ? 'e.g. Nina' : (idx === 1 ? 'e.g. Alex' : 'Recipient name'),
+    });
+    recipientInput.value = initial.recipientName || '';
+
+    const senderInput = h('input', {
+      type: 'text',
+      class: 'form-control',
+      id: `tgSender_${rowKey}`,
+      maxlength: TREE_SENDER_MAX,
+      placeholder: 'e.g. Santa, Mom & Dad, Серёг (optional)',
+    });
+    senderInput.value = initial.senderName || '';
+
+    const headInput = h('input', {
+      type: 'text',
+      class: 'form-control',
+      id: `tgTitle_${rowKey}`,
+      maxlength: GIFT_TITLE_MAX,
+      placeholder: 'Optional headline on the greeting card',
+    });
+    headInput.value = initial.title || '';
+
+    const msg = textareaWithCounter({
+      id: `tgMsg_${rowKey}`,
+      label: 'Card message / gift note',
+      value: initial.message || '',
+      max: GIFT_MESSAGE_MAX,
+      rows: 3,
+      placeholder: 'Write your holiday message, riddle, or gift details…',
+      required: true,
+    });
+
+    const codeInput = h('input', {
+      type: 'text',
+      class: 'form-control',
+      id: `tgCode_${rowKey}`,
+      maxlength: GIFT_CODE_MAX,
+      autocomplete: 'off',
+      placeholder: 'Optional gift card / voucher code (copyable + QR)',
+    });
+    codeInput.value = initial.giftCode || '';
+
+    const urlInput = h('input', {
+      type: 'url',
+      class: 'form-control',
+      id: `tgUrl_${rowKey}`,
+      maxlength: GIFT_URL_MAX,
+      inputmode: 'url',
+      autocapitalize: 'off',
+      spellcheck: 'false',
+      placeholder: 'https://… (optional link — shows as button + QR code!)',
+    });
+    urlInput.value = initial.giftUrl || '';
+
+    const numBadge = pill(`Gift #${idx + 1}`, idx % 2 === 0 ? 'red' : '');
+    const openedBadge = initial.openedAt ? pill(`Opened ${formatDateTime(initial.openedAt)}`, 'gold') : null;
+    const rmBtn = h('button', { type: 'button', class: 'btn btn-sm btn-outline-danger' }, icon('trash', 'me-1'), 'Remove');
+
+    const card = door(idx % 2 === 0 ? '' : 'green',
+      h('div', { class: 'd-flex justify-content-between align-items-center flex-wrap gap-2 mb-3' },
+        h('div', { class: 'd-flex align-items-center gap-2' }, numBadge, openedBadge),
+        rmBtn),
+      h('div', { class: 'row g-3 mb-3' },
+        h('div', { class: 'col-sm-6' },
+          h('label', { class: 'form-label fw-bold', for: recipientInput.id }, 'For (name on the box) ', h('span', { class: 'text-danger', 'aria-hidden': 'true' }, '*')),
+          recipientInput),
+        h('div', { class: 'col-sm-6' },
+          h('label', { class: 'form-label fw-bold', for: senderInput.id, text: 'From (optional signature)' }),
+          senderInput)),
+      picker.el,
+      h('div', { class: 'mb-3' },
+        h('label', { class: 'form-label fw-bold', for: headInput.id, text: 'Greeting card headline (optional)' }),
+        headInput),
+      msg.el,
+      h('div', { class: 'row g-3' },
+        h('div', { class: 'col-sm-6' },
+          h('label', { class: 'form-label fw-bold', for: codeInput.id, text: 'Gift code / PIN (optional)' }),
+          codeInput),
+        h('div', { class: 'col-sm-6' },
+          h('label', { class: 'form-label fw-bold', for: urlInput.id, text: 'Gift link + QR code (optional)' }),
+          urlInput)));
+
+    const row = {
+      id: initial.id || null,
+      card,
+      numBadge,
+      rmBtn,
+      recipientInput,
+      msgInput: msg.textarea,
+      getValue: () => ({
+        id: initial.id || undefined,
+        recipientName: recipientInput.value.trim(),
+        senderName: senderInput.value.trim() || null,
+        wrapStyle: picker.value(),
+        title: headInput.value.trim() || null,
+        message: msg.textarea.value.trim(),
+        giftCode: codeInput.value.trim() || null,
+        giftUrl: urlInput.value.trim() || null,
+      }),
+    };
+
+    rmBtn.addEventListener('click', () => {
+      if (rows.length <= 1) return;
+      const pos = rows.indexOf(row);
+      if (pos >= 0) rows.splice(pos, 1);
+      card.remove();
+      syncRowControls();
+    });
+
+    rows.push(row);
+    rowsHost.append(card);
+    syncRowControls();
+  }
+
+  const addBtn = h('button', { type: 'button', class: 'btn btn-outline-success w-100 mb-3' },
+    icon('plus-circle', 'me-2'), 'Add another gift box');
+  addBtn.addEventListener('click', () => {
+    if (rows.length >= MAX_TREE_GIFTS) return;
+    addGiftRow({});
+  });
+
+  function syncRowControls() {
+    rows.forEach((r, i) => {
+      r.numBadge.textContent = `Gift #${i + 1}`;
+      r.rmBtn.disabled = rows.length <= 1;
+      r.rmBtn.classList.toggle('d-none', rows.length <= 1);
+    });
+    addBtn.disabled = rows.length >= MAX_TREE_GIFTS;
+    addBtn.classList.toggle('d-none', rows.length >= MAX_TREE_GIFTS);
+  }
+
+  if (Array.isArray(initialGifts) && initialGifts.length > 0) {
+    initialGifts.forEach((g) => addGiftRow(g));
+  } else {
+    // Default to 2 contrasting gift boxes side-by-side (perfect for iPad under the tree!)
+    addGiftRow({ wrapStyle: 'crimson' });
+    addGiftRow({ wrapStyle: 'emerald' });
+  }
+
+  const submitBtn = h('button', { type: 'submit', class: 'btn btn-primary btn-lg w-100' },
+    icon('gift-fill', 'me-2'), submitLabel);
+
+  const form = h('form', { novalidate: true },
+    h('div', { class: 'mb-3' },
+      h('label', { class: 'form-label fw-bold', for: 'treeTitle' }, 'Title above the gifts ', h('span', { class: 'text-danger', 'aria-hidden': 'true' }, '*')),
+      titleInput),
+    h('div', { class: 'mb-4' },
+      h('label', { class: 'form-label fw-bold', for: 'treeSubtitle', text: 'Subtitle / prompt (optional)' }),
+      subtitleInput),
+    rowsHost,
+    addBtn,
+    submitBtn);
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const title = titleInput.value.trim();
+    if (!title) { titleInput.focus(); toast('Please enter a title for the showcase.', 'error'); return; }
+    const gifts = [];
+    for (let i = 0; i < rows.length; i++) {
+      const v = rows[i].getValue();
+      if (!v.recipientName) {
+        rows[i].recipientInput.focus();
+        toast(`Please enter who Gift #${i + 1} is for.`, 'error');
+        return;
+      }
+      if (!v.message) {
+        rows[i].msgInput.focus();
+        toast(`Please write a short message for Gift #${i + 1}.`, 'error');
+        return;
+      }
+      gifts.push(v);
+    }
+    setBusy(submitBtn, true, 'Saving…');
+    try {
+      await onSubmit({ title, subtitle: subtitleInput.value.trim() || null, gifts });
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      setBusy(submitBtn, false);
+    }
+  });
+
+  return form;
+}
+
+function treeCreateView() {
+  setTitle('Gifts under the tree');
+  const saved = myTreesSection();
+  const host = h('div');
+
+  const form = treeEditorForm({
+    submitLabel: 'Create 3D gift showcase',
+    onSubmit: async (payload) => {
+      const data = await api.createTree(payload);
+      rememberTree({
+        treeId: data.tree.id,
+        title: data.tree.title,
+        viewToken: data.viewToken,
+        editToken: data.editToken,
+        giftCount: data.gifts.length,
+      });
+      toast('Gift showcase created!');
+      host.replaceChildren(treeLinksCard({
+        tree: data.tree,
+        viewToken: data.viewToken,
+        editToken: data.editToken,
+        isNew: true,
+      }));
+      saved.refresh();
+      window.scrollTo({ top: 0 });
+    },
+  });
+
+  host.append(panel(
+    h('div', { class: 'd-flex align-items-center flex-wrap gap-2 mb-2' }, pill('Standalone · iPad ready', 'gold')),
+    h('h1', null, icon('tree-fill', 'me-2'), 'Gifts under the tree'),
+    h('p', { class: 'lead', text: 'Create 2 or more 3D gift boxes with names on each tag, put an iPad under your Christmas tree, and let everyone tap and unwrap their own box — complete with scannable QR codes!' }),
+    form));
+
+  return h('div', null, host, saved.el);
+}
+
+async function treeEditView({ id, token }) {
+  let data;
+  try {
+    data = await api.getTree(id, token);
+  } catch (err) {
+    if (err.status === 401 || err.status === 403) {
+      return errorPanel('This edit link is not valid', 'Check the private edit link you saved when creating the showcase.');
+    }
+    if (err.status === 404) {
+      forgetTree(id);
+      return errorPanel('Gift showcase not found', 'This showcase does not exist or has been deleted.');
+    }
+    throw err;
+  }
+  if (data.role !== 'edit') {
+    return errorPanel('View-only link', 'This link is for displaying the gifts. Open your private edit link to make changes.');
+  }
+
+  const state = { tree: data.tree, gifts: data.gifts || [] };
+  setTitle(`Edit · ${state.tree.title}`);
+  rememberTree({ treeId: state.tree.id, title: state.tree.title, editToken: token, giftCount: state.gifts.length });
+
+  const localSaved = findTree(state.tree.id);
+  const root = h('div');
+
+  function draw() {
+    clear(root);
+    const linksCard = localSaved && localSaved.viewToken
+      ? treeLinksCard({ tree: state.tree, viewToken: localSaved.viewToken, editToken: token, isNew: false })
+      : panel(
+        h('div', { class: 'd-flex align-items-center flex-wrap gap-2 mb-2' }, pill('Editor', 'gold'), h('h1', { class: 'mb-0', text: state.tree.title })),
+        h('p', { class: 'small text-muted mb-2', text: 'You can preview the iPad display directly or use the view-only iPad link you saved on creation.' }),
+        h('a', { class: 'btn btn-primary', href: withBase(`/tree/${enc(state.tree.id)}/${enc(token)}`) }, icon('tablet-landscape', 'me-2'), 'Preview iPad display'));
+
+    const form = treeEditorForm({
+      initialTree: state.tree,
+      initialGifts: state.gifts,
+      submitLabel: 'Save changes',
+      onSubmit: async (payload) => {
+        const res = await api.putTree(state.tree.id, token, payload);
+        state.tree = res.tree;
+        state.gifts = res.gifts || [];
+        rememberTree({ treeId: state.tree.id, title: state.tree.title, editToken: token, giftCount: state.gifts.length });
+        toast('Showcase saved! Reload the iPad tab to see updates.');
+        draw();
+      },
+    });
+
+    const resetBtn = h('button', { type: 'button', class: 'btn btn-outline-secondary w-100' },
+      icon('arrow-counterclockwise', 'me-1'), 'Reset all boxes to wrapped');
+    resetBtn.addEventListener('click', async () => {
+      const ok = await inlineConfirm(resetBtn, {
+        question: 'Reset unwrapped status on all gifts?',
+        detail: 'Every box will appear freshly wrapped again — handy after testing on the iPad.',
+        confirmText: 'Yes, reset',
+      });
+      if (!ok) return;
+      setBusy(resetBtn, true, 'Resetting…');
+      try {
+        const res = await api.resetTree(state.tree.id, token);
+        state.tree = res.tree;
+        state.gifts = res.gifts || [];
+        toast('All gifts reset to wrapped!');
+        draw();
+      } catch (err) {
+        toast(err.message, 'error');
+        setBusy(resetBtn, false);
+      }
+    });
+
+    const delBtn = h('button', { type: 'button', class: 'btn btn-link text-danger w-100' },
+      icon('trash', 'me-1'), 'Delete showcase');
+    delBtn.addEventListener('click', async () => {
+      const ok = await inlineConfirm(delBtn, {
+        question: 'Delete this gift showcase forever?',
+        detail: 'All gifts and links will stop working immediately.',
+        confirmText: 'Delete forever',
+        danger: true,
+        requireText: 'DELETE',
+      });
+      if (!ok) return;
+      setBusy(delBtn, true, 'Deleting…');
+      try {
+        await api.deleteTree(state.tree.id, token);
+        forgetTree(state.tree.id);
+        toast('Showcase deleted');
+        navigate('/tree');
+      } catch (err) {
+        toast(err.message, 'error');
+        setBusy(delBtn, false);
+      }
+    });
+
+    root.append(
+      linksCard,
+      panel(h('h2', { class: 'mb-3' }, icon('gift', 'me-2'), 'Edit gifts'), form),
+      door('locked', pill('Reset or delete', 'grey'),
+        h('div', { class: 'd-grid gap-2 mt-2' }, resetBtn, delBtn)));
+  }
+
+  draw();
+  return root;
+}
+
+/** Full-screen iPad "Under the Tree" multi-box 3D display (/tree/:id/:token) */
+async function treeDisplayView({ id, token }) {
+  let data;
+  try {
+    data = await api.getTree(id, token);
+  } catch (err) {
+    if (err.status === 401 || err.status === 403) {
+      return errorPanel('This gift showcase link is not valid', 'Check the link or QR code you scanned.');
+    }
+    if (err.status === 404) {
+      return errorPanel('Gift showcase not found', 'This showcase does not exist or has been deleted.');
+    }
+    throw err;
+  }
+
+  const { tree, role } = data;
+  const gifts = data.gifts || [];
+  setTitle(tree.title);
+  document.body.classList.add('is-gift-page', 'is-tree-display');
+  if (role === 'view') rememberTree({ treeId: tree.id, title: tree.title, viewToken: token, giftCount: gifts.length });
+
+  let muted = false;
+  let shelfCtrl = null;
+  let unwrapCtrl = null;
+  let activeGift = null;
+  let wakeLock = null;
+  let destroyed = false;
+
+  // Keep the iPad screen awake while placed under the Christmas tree (iPadOS 16.4+ / modern browsers)
+  async function requestWakeLock() {
+    if (destroyed || !navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') return;
+    try {
+      wakeLock = await navigator.wakeLock.request('screen');
+    } catch { /* user/browser declined or unsupported */ }
+  }
+  const onVisChange = () => {
+    if (document.visibilityState === 'visible') requestWakeLock();
+  };
+  document.addEventListener('visibilitychange', onVisChange);
+  requestWakeLock();
+
+  onCleanup(() => {
+    destroyed = true;
+    document.removeEventListener('visibilitychange', onVisChange);
+    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+    if (shelfCtrl) { shelfCtrl.destroy(); shelfCtrl = null; }
+    if (unwrapCtrl) { unwrapCtrl.destroy(); unwrapCtrl = null; }
+    document.body.classList.remove('is-gift-page', 'is-tree-display');
+  });
+
+  // Top compact floating bar
+  const soundIcon = icon('volume-up-fill');
+  const soundBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-sm gift-topbar__btn',
+    'aria-pressed': 'false',
+    title: 'Toggle festive sound effects',
+  }, soundIcon, h('span', { class: 'd-none d-sm-inline ms-1', text: 'Sound' }));
+  soundBtn.addEventListener('click', () => {
+    muted = !muted;
+    if (unwrapCtrl) unwrapCtrl.setMuted(muted);
+    soundBtn.setAttribute('aria-pressed', String(muted));
+    soundIcon.className = `bi bi-${muted ? 'volume-mute-fill' : 'volume-up-fill'}`;
+  });
+
+  const canFs = Boolean(document.documentElement.requestFullscreen);
+  const fsIcon = icon('arrows-fullscreen');
+  const fsBtn = canFs ? h('button', {
+    type: 'button',
+    class: 'btn btn-sm gift-topbar__btn',
+    title: 'Toggle fullscreen',
+  }, fsIcon, h('span', { class: 'd-none d-md-inline ms-1', text: 'Fullscreen' })) : null;
+  if (fsBtn) {
+    fsBtn.addEventListener('click', async () => {
+      try {
+        if (!document.fullscreenElement) await document.documentElement.requestFullscreen();
+        else await document.exitFullscreen();
+      } catch { /* ignore */ }
+    });
+  }
+
+  const backToShelfBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-sm gift-topbar__btn gift-topbar__brand d-none',
+  }, icon('arrow-left', 'me-1'), 'All gifts');
+
+  const topReplayBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-sm gift-topbar__btn d-none',
+    title: 'Replay 3D unwrapping',
+  }, icon('arrow-counterclockwise'), h('span', { class: 'd-none d-sm-inline ms-1', text: 'Replay' }));
+
+  const brandBadge = h('span', { class: 'gift-topbar__brand-static' }, icon('tree-fill', 'me-1'), tree.title);
+  const editLink = role === 'edit'
+    ? h('a', { class: 'btn btn-sm gift-topbar__btn', href: withBase(`/tree/${enc(tree.id)}/edit/${enc(token)}`) }, icon('pencil', 'me-1'), 'Edit')
+    : null;
+
+  const topbar = h('div', { class: 'gift-topbar' },
+    h('div', { class: 'd-flex align-items-center gap-2 min-w-0' }, backToShelfBtn, brandBadge),
+    h('div', { class: 'd-flex align-items-center gap-2' }, topReplayBtn, editLink, fsBtn, soundBtn));
+
+  const bodyHost = h('div', { class: 'tree-body-host' });
+  const root = h('div', { class: 'gift-experience tree-experience' }, topbar, bodyHost);
+
+  const engineUrl = new URL('gift3d.js', document.baseURI).href;
+
+  function renderShelf() {
+    activeGift = null;
+    if (unwrapCtrl) { unwrapCtrl.destroy(); unwrapCtrl = null; }
+    if (shelfCtrl) { shelfCtrl.destroy(); shelfCtrl = null; }
+    backToShelfBtn.classList.add('d-none');
+    topReplayBtn.classList.add('d-none');
+    brandBadge.classList.remove('d-none');
+
+    const hero = h('div', { class: 'gift-hero tree-hero' },
+      h('div', { class: 'gift-hero__eyebrow' }, icon('stars', 'me-1'), 'Under the Christmas Tree'),
+      h('h1', { class: 'gift-hero__title', text: tree.title }),
+      h('p', { class: 'gift-hero__sub', text: tree.subtitle || 'Tap your gift box to untie the ribbon and unwrap it!' }));
+
+    const grid = h('div', { class: `tree-grid tree-grid--count-${Math.min(gifts.length, 4)}` });
+    const shelfItems = [];
+
+    for (const g of gifts) {
+      const stageHost = h('div', { class: 'tree-gift-card__stage' },
+        h('div', { class: 'gift-stage-loading' }, h('div', { class: 'spinner-border spinner-border-sm text-light', 'aria-hidden': 'true' })));
+      const opened = Boolean(g.openedAt);
+
+      const card = h('button', {
+        type: 'button',
+        class: `tree-gift-card tree-gift-card--${g.wrapStyle || 'crimson'}${opened ? ' is-opened' : ''}`,
+        'aria-label': `Open gift for ${g.recipientName}`,
+      },
+      h('div', { class: 'tree-gift-card__top' },
+        opened
+          ? h('span', { class: 'tree-status-pill tree-status-pill--done' }, icon('check-circle-fill', 'me-1'), 'Opened')
+          : h('span', { class: 'tree-status-pill' }, icon('stars', 'me-1'), 'Wrapped')),
+      stageHost,
+      h('div', { class: 'tree-nameplate' },
+        h('span', { class: 'tree-nameplate__for', text: 'For' }),
+        h('span', { class: 'tree-nameplate__name', text: g.recipientName }),
+        g.senderName ? h('span', { class: 'tree-nameplate__from', text: `From ${g.senderName}` }) : null),
+      h('div', { class: 'tree-gift-card__cta' },
+        icon(opened ? 'arrow-counterclockwise' : 'gift-fill', 'me-1'),
+        opened ? 'Open again' : 'Tap to unwrap'));
+
+      card.addEventListener('click', () => openBoxFocus(g));
+      grid.append(card);
+      shelfItems.push({
+        host: stageHost,
+        wrapStyle: g.wrapStyle,
+        recipientName: g.recipientName,
+        senderName: g.senderName ?? null,
+        opened,
+      });
+    }
+
+    bodyHost.replaceChildren(hero, grid);
+
+    // Mount single shared WebGL 3D renderer for all boxes on the shelf
+    const mountToken = Symbol();
+    bodyHost._mountToken = mountToken;
+    import(engineUrl).then(async (mod) => {
+      if (destroyed || bodyHost._mountToken !== mountToken) return;
+      await new Promise((r) => requestAnimationFrame(r));
+      if (destroyed || bodyHost._mountToken !== mountToken) return;
+      shelfCtrl = await mod.mountGiftShelf3D(shelfItems);
+      if (destroyed || bodyHost._mountToken !== mountToken) {
+        shelfCtrl.destroy();
+        shelfCtrl = null;
+      }
+    }).catch((err) => console.error('Failed to mount 3D gift shelf:', err));
+  }
+
+  function openBoxFocus(gift) {
+    activeGift = gift;
+    if (shelfCtrl) { shelfCtrl.destroy(); shelfCtrl = null; }
+    if (unwrapCtrl) { unwrapCtrl.destroy(); unwrapCtrl = null; }
+    backToShelfBtn.classList.remove('d-none');
+    brandBadge.classList.add('d-none');
+
+    let openedSent = false;
+    const fromLabel = gift.senderName ? `From ${gift.senderName}` : 'A special gift for you';
+
+    const subtitleEl = h('p', { class: 'gift-hero__sub', text: 'Drag to spin the box · Tap the bow to untie the ribbon' });
+    const hero = h('div', { class: 'gift-hero' },
+      h('div', { class: 'gift-hero__eyebrow' }, icon('stars', 'me-1'), fromLabel),
+      h('h1', { class: 'gift-hero__title', text: `For ${gift.recipientName}!` }),
+      subtitleEl);
+
+    const canvasHost = h('div', { class: 'gift-stage-canvas-host' },
+      h('div', { class: 'gift-stage-loading' },
+        h('div', { class: 'spinner-border text-light', 'aria-hidden': 'true' }),
+        h('div', { class: 'mt-2 small', text: 'Preparing your 3D gift…' })));
+    const dragHint = h('div', { class: 'gift-stage-hint', 'aria-hidden': 'true' },
+      icon('arrows-move', 'me-1'), 'Drag to spin · Tap to unwrap');
+    const stageWrap = h('div', { class: `gift-stage-wrap gift-stage-wrap--${gift.wrapStyle || 'crimson'}` },
+      canvasHost, dragHint);
+
+    const step1 = h('span', { class: 'gift-step gift-step--active' }, icon('1-circle-fill', 'me-1'), 'Untie ribbon');
+    const step2 = h('span', { class: 'gift-step' }, icon('2-circle-fill', 'me-1'), 'Open lid');
+    const step3 = h('span', { class: 'gift-step' }, icon('3-circle-fill', 'me-1'), 'Your gift');
+    const stepsBar = h('div', { class: 'gift-steps', 'aria-hidden': 'true' }, step1, step2, step3);
+
+    const actionBtn = h('button', { type: 'button', class: 'btn btn-gift-action' },
+      icon('gift-fill', 'me-2'), 'Pull the ribbon');
+    const controls = h('div', { class: 'gift-controls' }, stepsBar, actionBtn);
+
+    let safeHost = '';
+    if (gift.giftUrl) {
+      try { safeHost = new URL(gift.giftUrl).hostname; } catch { safeHost = ''; }
+    }
+
+    // Optional copyable gift/voucher code box
+    let codeBlock = null;
+    if (gift.giftCode) {
+      const copyCodeBtn = h('button', { type: 'button', class: 'btn btn-sm btn-outline-success' },
+        icon('clipboard', 'me-1'), 'Copy');
+      copyCodeBtn.addEventListener('click', async () => {
+        const ok = await copyText(gift.giftCode);
+        toast(ok ? 'Gift code copied!' : 'Copy the code manually', ok ? 'success' : 'error');
+      });
+      codeBlock = h('div', { class: 'gift-code-box mt-3' },
+        h('div', { class: 'small text-muted fw-bold text-uppercase mb-1', text: 'Gift code' }),
+        h('div', { class: 'd-flex align-items-center justify-content-between gap-2 flex-wrap' },
+          h('code', { class: 'gift-code-box__val', text: gift.giftCode }),
+          copyCodeBtn));
+    }
+
+    // QR code: ideal on iPad so the recipient scans the link (or voucher code) straight to their phone!
+    let qrSection = null;
+    if (gift.giftUrl) {
+      qrSection = h('div', { class: 'gift-card-link-box mt-3 text-center' },
+        qrCodeSlot(gift.giftUrl, { caption: 'Scan with your phone to open', size: 184 }),
+        h('a', {
+          class: 'btn btn-success btn-lg w-100 mt-2',
+          href: gift.giftUrl,
+          target: '_blank',
+          rel: 'noopener noreferrer',
+        }, icon('box-arrow-up-right', 'me-2'), 'Open gift link'),
+        safeHost ? h('p', { class: 'small text-muted mt-1 mb-0', text: safeHost }) : null);
+    } else if (gift.giftCode) {
+      qrSection = h('div', { class: 'mt-3 text-center' },
+        qrCodeSlot(gift.giftCode, { caption: 'Scan gift code with your phone', size: 164, compact: true }));
+    }
+
+    const cardReplayBtn = h('button', { type: 'button', class: 'btn btn-outline-success' },
+      icon('arrow-counterclockwise', 'me-1'), 'Replay 3D unwrapping');
+    const cardBackBtn = h('button', { type: 'button', class: 'btn btn-primary' },
+      icon('tree-fill', 'me-1'), 'Back to gifts under the tree');
+    cardBackBtn.addEventListener('click', () => {
+      renderShelf();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+
+    const revealCardEl = h('section', { class: 'gift-reveal-wrap d-none', 'aria-live': 'polite' },
+      h('div', { class: 'gift-reveal-card' },
+        h('div', { class: 'gift-wax-seal', 'aria-hidden': 'true' }, icon('gift-fill')),
+        h('div', { class: 'text-center mb-3' },
+          pill(fromLabel, 'gold'),
+          h('h2', { class: 'gift-reveal-card__title', text: gift.title || `Happy Holidays, ${gift.recipientName}!` })),
+        h('div', { class: 'gift-card-message-wrap' },
+          h('div', { class: 'gift-card-message', text: gift.message })),
+        codeBlock,
+        qrSection,
+        h('div', { class: 'd-flex flex-wrap justify-content-center gap-2 mt-4' },
+          cardBackBtn,
+          cardReplayBtn)));
+
+    bodyHost.replaceChildren(hero, stageWrap, controls, revealCardEl);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+
+    function syncStage(stage) {
+      step1.className = 'gift-step' + (stage === 'wrapped' || stage === 'untying' ? ' gift-step--active' : ' gift-step--done');
+      step2.className = 'gift-step' + (stage === 'untied' || stage === 'opening' ? ' gift-step--active' : (stage === 'opened' ? ' gift-step--done' : ''));
+      step3.className = 'gift-step' + (stage === 'opened' ? ' gift-step--active gift-step--done' : '');
+      topReplayBtn.classList.toggle('d-none', stage === 'wrapped');
+      dragHint.classList.toggle('is-faded', stage === 'opening' || stage === 'opened');
+
+      if (stage === 'wrapped') {
+        subtitleEl.textContent = 'Drag to spin the box · Tap the bow to untie the ribbon';
+        controls.classList.remove('d-none');
+        actionBtn.disabled = false;
+        actionBtn.className = 'btn btn-gift-action';
+        actionBtn.replaceChildren(icon('gift-fill', 'me-2'), 'Pull the ribbon');
+        revealCardEl.classList.add('d-none');
+        revealCardEl.classList.remove('is-visible');
+        stageWrap.classList.remove('is-opened');
+      } else if (stage === 'untying') {
+        subtitleEl.textContent = 'Untying the satin bow…';
+        actionBtn.disabled = true;
+        actionBtn.replaceChildren(h('span', { class: 'spinner-border spinner-border-sm me-2', 'aria-hidden': 'true' }), 'Untying ribbon…');
+      } else if (stage === 'untied') {
+        subtitleEl.textContent = 'Warm light is glowing inside! Tap the box to open it';
+        actionBtn.disabled = false;
+        actionBtn.className = 'btn btn-gift-action btn-gift-action--gold';
+        actionBtn.replaceChildren(icon('stars', 'me-2'), 'Open the gift box!');
+      } else if (stage === 'opening') {
+        subtitleEl.textContent = 'Unwrapping your surprise…';
+        actionBtn.disabled = true;
+        actionBtn.replaceChildren(h('span', { class: 'spinner-border spinner-border-sm me-2', 'aria-hidden': 'true' }), 'Unwrapping…');
+      } else if (stage === 'opened') {
+        subtitleEl.textContent = `Happy Holidays, ${gift.recipientName}!`;
+        controls.classList.add('d-none');
+        stageWrap.classList.add('is-opened');
+        revealCardEl.classList.remove('d-none');
+        requestAnimationFrame(() => revealCardEl.classList.add('is-visible'));
+
+        if (!openedSent) {
+          openedSent = true;
+          api.openTreeGift(tree.id, token, gift.id).then((res) => {
+            if (res && res.openedAt) gift.openedAt = res.openedAt;
+          }).catch(() => {});
+        }
+      }
+    }
+
+    actionBtn.addEventListener('click', () => { if (unwrapCtrl) unwrapCtrl.advance(); });
+    const doReplay = () => {
+      if (!unwrapCtrl) return;
+      unwrapCtrl.replay();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    };
+    topReplayBtn.onclick = doReplay;
+    cardReplayBtn.addEventListener('click', doReplay);
+
+    const mountToken = Symbol();
+    bodyHost._mountToken = mountToken;
+    import(engineUrl).then(async (mod) => {
+      if (destroyed || bodyHost._mountToken !== mountToken) return;
+      await new Promise((r) => requestAnimationFrame(r));
+      if (destroyed || bodyHost._mountToken !== mountToken) return;
+      unwrapCtrl = await mod.mountGift3D(canvasHost, {
+        wrapStyle: gift.wrapStyle,
+        recipientName: gift.recipientName,
+        senderName: gift.senderName ?? null,
+        groupName: tree.title,
+        onStageChange: syncStage,
+      });
+      if (destroyed || bodyHost._mountToken !== mountToken) {
+        unwrapCtrl.destroy();
+        unwrapCtrl = null;
+        return;
+      }
+      unwrapCtrl.setMuted(muted);
+    }).catch((err) => {
+      console.error('Failed to mount 3D gift:', err);
+      if (!destroyed && bodyHost._mountToken === mountToken) syncStage('opened');
+    });
+  }
+
+  backToShelfBtn.addEventListener('click', () => {
+    if (activeGift) {
+      renderShelf();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  });
+
+  renderShelf();
   return root;
 }
 

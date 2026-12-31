@@ -25,6 +25,7 @@ import {
   requiredText,
   singleLine,
   todayUtc,
+  treeGiftsPayload,
   wrapStyle,
 } from './validate.js';
 
@@ -134,6 +135,33 @@ function giftRevealView(g, recipientName) {
     recipientName,
     title: g.title ?? null,
     message: g.message,
+    giftUrl: g.gift_url ?? null,
+    wrapStyle: g.wrap_style || 'crimson',
+    createdAt: g.created_at,
+    updatedAt: g.updated_at,
+    openedAt: g.opened_at ?? null,
+  };
+}
+
+function treeView(t) {
+  return {
+    id: t.id,
+    title: t.title,
+    subtitle: t.subtitle ?? null,
+    createdAt: t.created_at,
+    updatedAt: t.updated_at,
+  };
+}
+
+function treeGiftView(g) {
+  return {
+    id: g.id,
+    position: Number(g.position),
+    recipientName: g.recipient_name,
+    senderName: g.sender_name ?? null,
+    title: g.title ?? null,
+    message: g.message,
+    giftCode: g.gift_code ?? null,
     giftUrl: g.gift_url ?? null,
     wrapStyle: g.wrap_style || 'crimson',
     createdAt: g.created_at,
@@ -730,6 +758,170 @@ async function openGift(request, env, group) {
   return json({ openedAt: updated ? updated.opened_at : db.nowIso() });
 }
 
+// ---------- standalone gift trees ("Under the Tree") ----------
+
+async function loadTree(env, id) {
+  if (!isGroupId(id)) throw new HttpError(404, 'Gift showcase not found');
+  const tree = await db.getGiftTree(env.DB, id);
+  if (!tree) throw new HttpError(404, 'Gift showcase not found');
+  return tree;
+}
+
+async function resolveTreeRole(request, tree, { requireEdit = false } = {}) {
+  const token = bearer(request);
+  if (!token || !isToken(token)) throw new HttpError(401, 'Showcase link required');
+  const hash = await sha256Hex(token);
+  const isEdit = timingSafeEqual(hash, tree.edit_token_hash);
+  const isView = timingSafeEqual(hash, tree.view_token_hash);
+  if (requireEdit) {
+    if (!isEdit) throw new HttpError(403, 'This edit link is not valid for this showcase');
+    return 'edit';
+  }
+  if (isEdit) return 'edit';
+  if (isView) return 'view';
+  throw new HttpError(403, 'This link is not valid for this showcase');
+}
+
+async function createTree(request, env) {
+  await enforceRateLimit(env.CREATE_LIMITER, clientIp(request));
+  const body = await readJsonBody(request);
+  const title = singleLine(body.title, 'Showcase title', LIMITS.treeTitle, true);
+  const subtitle = singleLine(body.subtitle, 'Subtitle', LIMITS.treeSubtitle, false);
+  const items = treeGiftsPayload(body.gifts);
+
+  const viewToken = randomToken();
+  const editToken = randomToken();
+  const [viewTokenHash, editTokenHash] = await Promise.all([
+    sha256Hex(viewToken),
+    sha256Hex(editToken),
+  ]);
+  const now = db.nowIso();
+
+  let created = null;
+  for (let i = 0; i < 5 && !created; i++) {
+    const id = randomId(10);
+    const giftRows = items.map((item) => ({
+      ...item,
+      id: randomId(16, PARTICIPANT_ID_ALPHABET),
+      createdAt: now,
+      updatedAt: now,
+      openedAt: null,
+    }));
+    try {
+      created = await db.createGiftTree(
+        env.DB,
+        { id, title, subtitle, viewTokenHash, editTokenHash, createdAt: now, updatedAt: now },
+        giftRows,
+      );
+    } catch (e) {
+      if (!UNIQUE_RE.test(String(e?.message))) throw e;
+    }
+  }
+  if (!created) throw new HttpError(500, 'Could not allocate a showcase id, please retry');
+  return json(
+    {
+      tree: treeView(created.tree),
+      gifts: created.gifts.map(treeGiftView),
+      viewToken,
+      editToken,
+    },
+    201,
+  );
+}
+
+async function getTree(request, env, tree) {
+  const role = await resolveTreeRole(request, tree);
+  const gifts = await db.listTreeGifts(env.DB, tree.id);
+  return json({ tree: treeView(tree), gifts: gifts.map(treeGiftView), role });
+}
+
+async function putTree(request, env, tree) {
+  await resolveTreeRole(request, tree, { requireEdit: true });
+  const body = await readJsonBody(request);
+  const title = singleLine(body.title, 'Showcase title', LIMITS.treeTitle, true);
+  const subtitle = singleLine(body.subtitle, 'Subtitle', LIMITS.treeSubtitle, false);
+  const items = treeGiftsPayload(body.gifts);
+
+  const existing = await db.listTreeGifts(env.DB, tree.id);
+  const existingMap = new Map(existing.map((g) => [g.id, g]));
+  const usedIds = new Set();
+  const now = db.nowIso();
+
+  const nextGifts = items.map((item) => {
+    const prev = item.id && !usedIds.has(item.id) ? existingMap.get(item.id) : null;
+    const id = prev ? prev.id : randomId(16, PARTICIPANT_ID_ALPHABET);
+    usedIds.add(id);
+    return {
+      ...item,
+      id,
+      createdAt: prev ? prev.created_at : now,
+      updatedAt: now,
+      openedAt: prev ? prev.opened_at : null,
+    };
+  });
+
+  const updated = await db.updateGiftTree(
+    env.DB,
+    tree.id,
+    { title, subtitle, updatedAt: now },
+    nextGifts,
+  );
+  return json({ tree: treeView(updated.tree), gifts: updated.gifts.map(treeGiftView) });
+}
+
+async function openTreeGift(request, env, tree, giftId) {
+  await resolveTreeRole(request, tree);
+  if (!isParticipantId(giftId)) throw new HttpError(404, 'Gift not found');
+  const existing = await db.getTreeGiftById(env.DB, tree.id, giftId);
+  if (!existing) throw new HttpError(404, 'Gift not found');
+  const updated = await db.markTreeGiftOpened(env.DB, tree.id, giftId, db.nowIso());
+  return json({ id: giftId, openedAt: updated ? updated.opened_at : db.nowIso() });
+}
+
+async function resetTree(request, env, tree) {
+  await resolveTreeRole(request, tree, { requireEdit: true });
+  const updated = await db.resetGiftTreeOpened(env.DB, tree.id, db.nowIso());
+  return json({ tree: treeView(updated.tree), gifts: updated.gifts.map(treeGiftView) });
+}
+
+async function removeTree(request, env, tree) {
+  await resolveTreeRole(request, tree, { requireEdit: true });
+  await db.deleteGiftTree(env.DB, tree.id);
+  return noContent();
+}
+
+async function routeTrees(request, env, parts, method) {
+  // POST /api/trees
+  if (parts.length === 2) {
+    if (method === 'POST') return createTree(request, env);
+    throw new HttpError(405, 'Method not allowed');
+  }
+  const tree = await loadTree(env, parts[2]);
+  const rest = parts.slice(3);
+
+  // /api/trees/:id
+  if (rest.length === 0) {
+    if (method === 'GET') return getTree(request, env, tree);
+    if (method === 'PUT') return putTree(request, env, tree);
+    if (method === 'DELETE') return removeTree(request, env, tree);
+    throw new HttpError(405, 'Method not allowed');
+  }
+
+  // POST /api/trees/:id/reset
+  if (rest.length === 1 && rest[0] === 'reset') {
+    if (method === 'POST') return resetTree(request, env, tree);
+    throw new HttpError(405, 'Method not allowed');
+  }
+
+  // POST /api/trees/:id/gifts/:gid/open
+  if (rest.length === 3 && rest[0] === 'gifts' && rest[2] === 'open') {
+    if (method === 'POST') return openTreeGift(request, env, tree, rest[1]);
+    throw new HttpError(405, 'Method not allowed');
+  }
+
+  throw new HttpError(404, 'Not found');
+}
+
 // ---------- router ----------
 
 async function routeApi(request, env, ctx) {
@@ -751,6 +943,11 @@ async function routeApi(request, env, ctx) {
   if (parts[1] === 'config' && parts.length === 2) {
     if (method === 'GET') return getConfig(env);
     throw new HttpError(405, 'Method not allowed');
+  }
+
+  // /api/trees/* ("Under the Tree" standalone showcases)
+  if (parts[1] === 'trees') {
+    return routeTrees(request, env, parts, method);
   }
 
   if (parts[1] !== 'groups') throw new HttpError(404, 'Not found');
@@ -898,6 +1095,8 @@ async function purgeExpired(env) {
   const cutoffDate = cutoffIso.slice(0, 10);
   const removed = await db.purgeExpiredGroups(env.DB, cutoffDate, cutoffIso);
   if (removed) console.log(`Retention sweep removed ${removed} expired group(s)`);
+  const removedTrees = await db.purgeExpiredTrees(env.DB, cutoffIso);
+  if (removedTrees) console.log(`Retention sweep removed ${removedTrees} expired gift showcase(s)`);
 }
 
 // The app can be mounted under a path prefix (env.BASE_PATH, e.g. "/secret-santa"
