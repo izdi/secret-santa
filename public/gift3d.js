@@ -589,6 +589,96 @@ function createSnowPedestalTexture(THREE) {
   return tex;
 }
 
+/** Rich dark midnight-wood floor texture with warm radial tree-light pool & seamless fade. */
+function createDarkFloorTexture(THREE) {
+  const size = 1024;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d');
+  const cx = size / 2;
+
+  // Deep dark warm-charcoal base
+  ctx.fillStyle = '#090b11';
+  ctx.fillRect(0, 0, size, size);
+
+  // Subtle dark parquet / hardwood plank lines (echoing a cozy room floor at night)
+  const plankW = 64;
+  for (let x = 0; x < size; x += plankW) {
+    const shade = (x / plankW) % 2 === 0 ? 'rgba(255, 224, 185, 0.022)' : 'rgba(0, 0, 0, 0.08)';
+    ctx.fillStyle = shade;
+    ctx.fillRect(x, 0, plankW - 2, size);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+    ctx.fillRect(x + plankW - 2, 0, 2, size);
+  }
+  // Subtle wood grain streaks
+  ctx.strokeStyle = 'rgba(255, 218, 172, 0.025)';
+  ctx.lineWidth = 1.5;
+  for (let i = 0; i < 90; i++) {
+    const gx = (i * 37) % size;
+    ctx.beginPath();
+    ctx.moveTo(gx, 0);
+    ctx.lineTo(gx + ((i % 3) - 1) * 4, size);
+    ctx.stroke();
+  }
+
+  // Soft warm holiday pool of light across the center of the dark floor
+  const pool = ctx.createRadialGradient(cx, cx, 24, cx, cx, cx * 0.92);
+  pool.addColorStop(0, 'rgba(255, 206, 134, 0.16)');
+  pool.addColorStop(0.38, 'rgba(130, 92, 68, 0.09)');
+  pool.addColorStop(0.72, 'rgba(18, 22, 34, 0.03)');
+  pool.addColorStop(1, 'rgba(8, 10, 16, 0)');
+  ctx.fillStyle = pool;
+  ctx.fillRect(0, 0, size, size);
+
+  // Smooth circular alpha mask so the 3D floor blends invisibly into the page background
+  ctx.globalCompositeOperation = 'destination-in';
+  const mask = ctx.createRadialGradient(cx, cx, size * 0.14, cx, cx, size * 0.48);
+  mask.addColorStop(0, 'rgba(0,0,0,1)');
+  mask.addColorStop(0.52, 'rgba(0,0,0,0.85)');
+  mask.addColorStop(0.80, 'rgba(0,0,0,0.22)');
+  mask.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = mask;
+  ctx.fillRect(0, 0, size, size);
+  ctx.globalCompositeOperation = 'source-over';
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/** Deep grounded contact shadow + faint colored reflection glow directly under a box on the dark floor. */
+function createContactShadowTexture(THREE, tintHex = '#ffd26a') {
+  const size = 256;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d');
+  const cx = size / 2;
+
+  // Soft warm ambient bounce halo around the base
+  const bounce = ctx.createRadialGradient(cx, cx, 36, cx, cx, cx);
+  bounce.addColorStop(0, `${tintHex}33`);
+  bounce.addColorStop(0.55, `${tintHex}14`);
+  bounce.addColorStop(1, `${tintHex}00`);
+  ctx.fillStyle = bounce;
+  ctx.fillRect(0, 0, size, size);
+
+  // Grounded deep contact shadow right under the square base of the gift
+  const shadow = ctx.createRadialGradient(cx, cx, 20, cx, cx, cx * 0.72);
+  shadow.addColorStop(0, 'rgba(0, 0, 0, 0.92)');
+  shadow.addColorStop(0.48, 'rgba(0, 0, 0, 0.74)');
+  shadow.addColorStop(0.78, 'rgba(0, 0, 0, 0.28)');
+  shadow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = shadow;
+  ctx.fillRect(0, 0, size, size);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
 /** Build a sculpted wide 3D satin ribbon loop along a 3D teardrop curve. */
 function buildBowLoopGeometry(THREE, { length = 0.85, height = 0.52, width = 0.28, thickness = 0.025 } = {}) {
   const curve = new THREE.CatmullRomCurve3([
@@ -738,7 +828,9 @@ async function mountWebGLGift(container, opts) {
   const glowTex = trackTex(createGlowTexture(THREE, theme.glow, false));
   const starGlowTex = trackTex(createGlowTexture(THREE, theme.glow, true));
   const beamTex = trackTex(createBeamTexture(THREE, theme.glow));
-  const snowTex = trackTex(createSnowPedestalTexture(THREE));
+  const isDarkFloor = Boolean(opts.darkFloor);
+  const snowTex = trackTex(isDarkFloor ? createContactShadowTexture(THREE, theme.paperA) : createSnowPedestalTexture(THREE));
+  const darkFloorTex = isDarkFloor ? trackTex(createDarkFloorTexture(THREE)) : null;
 
   const paperMat = trackMat(new THREE.MeshStandardMaterial({
     map: paperMap,
@@ -770,13 +862,29 @@ async function mountWebGLGift(container, opts) {
   const turntable = new THREE.Group();
   scene.add(turntable);
 
-  // Frosted snowy stage disc underneath
+  if (isDarkFloor && darkFloorTex) {
+    const floorPlane = new THREE.Mesh(
+      trackGeo(new THREE.CircleGeometry(4.8, 64)),
+      trackMat(new THREE.MeshStandardMaterial({
+        map: darkFloorTex,
+        roughness: 0.44,
+        metalness: 0.16,
+        transparent: true,
+        depthWrite: false,
+      })),
+    );
+    floorPlane.rotation.x = -Math.PI / 2;
+    floorPlane.position.y = -0.025;
+    scene.add(floorPlane);
+  }
+
+  // Grounded contact shadow / snowy pedestal disc underneath
   const pedestal = new THREE.Mesh(
-    trackGeo(new THREE.CircleGeometry(3.4, 48)),
+    trackGeo(new THREE.CircleGeometry(isDarkFloor ? 2.55 : 3.4, 48)),
     trackMat(new THREE.MeshBasicMaterial({ map: snowTex, transparent: true, depthWrite: false })),
   );
   pedestal.rotation.x = -Math.PI / 2;
-  pedestal.position.y = -0.02;
+  pedestal.position.y = -0.01;
   turntable.add(pedestal);
 
   // Box assembly (bounces, trembles, floats subtly)
@@ -1463,8 +1571,8 @@ async function mountWebGLGift(container, opts) {
 
     // ---- Stage-specific 3D choreography ----
     if (stage === 'wrapped') {
-      const bob = reduceMotion ? 0 : Math.sin(totalTime * 2.1) * 0.055;
-      const hoverLift = hovering && !reduceMotion ? 0.06 : 0;
+      const bob = (reduceMotion || isDarkFloor) ? 0 : Math.sin(totalTime * 2.1) * 0.055;
+      const hoverLift = hovering && !reduceMotion ? (isDarkFloor ? 0.04 : 0.06) : 0;
       giftRoot.position.y += (bob + hoverLift - giftRoot.position.y) * Math.min(1, dt * 8);
       if (!reduceMotion) {
         tagPivot.rotation.z = Math.sin(totalTime * 2.4) * 0.06;
@@ -1793,32 +1901,58 @@ export async function mountGift3D(container, opts = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Multi-Box 3D Shelf Renderer (for iPad "Under the Tree" Showcase)
-// Uses ONE single shared WebGLRenderer blitted onto each card's 2D canvas so
-// even 8 boxes side-by-side stay smooth on iPad Safari with zero context limits.
+// Full-Screen Dark-Floor Multi-Gift 3D Stage (for iPad "Under the Tree")
+// Places huge, borderless 3D gift boxes directly on a shared dark reflective
+// floor with grounded shadows, raycast tap-to-open, and projected screen coords
+// for floating calligraphic nameplates directly in front of each box.
 // ---------------------------------------------------------------------------
-export async function mountGiftShelf3D(items) {
+export async function mountGiftFloor3D(container, items, { onSelect, onLayout } = {}) {
   if (!Array.isArray(items) || items.length === 0) return { engine: 'none', destroy() {} };
+
   try {
     const THREE = await import(THREE_CDN);
     if (document.fonts && document.fonts.ready) {
       await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 250))]);
     }
     const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const RW_PX = 420;
-    const RH_PX = 360;
 
-    const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true, powerPreference: 'high-performance' });
-    renderer.setPixelRatio(dpr);
-    renderer.setSize(RW_PX, RH_PX, false);
+    const canvas = document.createElement('canvas');
+    canvas.className = 'tree-floor-canvas';
+    canvas.setAttribute('role', 'img');
+    canvas.setAttribute(
+      'aria-label',
+      `3D gifts under the Christmas tree: ${items.map((i) => i.recipientName).join(', ')}`,
+    );
+    container.replaceChildren(canvas);
+
+    const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.15;
+    renderer.toneMappingExposure = 1.18;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
 
-    const camera = new THREE.PerspectiveCamera(35, RW_PX / RH_PX, 0.1, 40);
-    camera.position.set(0, 2.55, 6.2);
-    camera.lookAt(0, 1.0, 0);
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(34, 1, 0.1, 80);
+
+    // Cozy holiday tree lighting on a dark floor
+    scene.add(new THREE.HemisphereLight('#fff2db', '#141928', 0.85));
+
+    const keyLight = new THREE.DirectionalLight('#ffefd1', 2.15);
+    keyLight.position.set(4.5, 8.2, 6.0);
+    scene.add(keyLight);
+
+    // Warm rose-gold tree rim light from behind (looks amazing next to a Christmas tree!)
+    const treeGlow = new THREE.PointLight('#ff9fc2', 1.45, 22);
+    treeGlow.position.set(0, 3.6, -4.2);
+    scene.add(treeGlow);
+
+    const coolRim = new THREE.DirectionalLight('#7db6ff', 0.95);
+    coolRim.position.set(-6.0, 4.5, -4.0);
+    scene.add(coolRim);
+
+    const shimmerLight = new THREE.PointLight('#ffd275', 1.35, 16);
+    shimmerLight.position.set(0, 3.0, 4.2);
+    scene.add(shimmerLight);
 
     const disposableGeos = [];
     const disposableMats = [];
@@ -1827,27 +1961,41 @@ export async function mountGiftShelf3D(items) {
     const trackMat = (m) => (disposableMats.push(m), m);
     const trackTex = (t) => (disposableTexs.push(t), t);
 
-    // Shared geometries across all boxes on the shelf
-    const snowTex = trackTex(createSnowPedestalTexture(THREE));
-    const snowMat = trackMat(new THREE.MeshBasicMaterial({ map: snowTex, transparent: true, depthWrite: false }));
-    const goldTrimMat = trackMat(new THREE.MeshStandardMaterial({ color: '#e8b948', roughness: 0.25, metalness: 0.65 }));
+    // Shared dark reflective hardwood floor plane
+    const floorTex = trackTex(createDarkFloorTexture(THREE));
+    const floorPlane = new THREE.Mesh(
+      trackGeo(new THREE.CircleGeometry(16, 64)),
+      trackMat(new THREE.MeshStandardMaterial({
+        map: floorTex,
+        roughness: 0.42,
+        metalness: 0.16,
+        transparent: true,
+        depthWrite: false,
+      })),
+    );
+    floorPlane.rotation.x = -Math.PI / 2;
+    floorPlane.position.y = 0;
+    scene.add(floorPlane);
 
-    const pedestalGeo = trackGeo(new THREE.CircleGeometry(3.0, 40));
+    // Shared box geometries
+    const goldTrimMat = trackMat(new THREE.MeshStandardMaterial({ color: '#e8b948', roughness: 0.24, metalness: 0.68 }));
     const bodyGeo = trackGeo(new THREE.BoxGeometry(2.15, 1.75, 2.15));
     const lidGeo = trackGeo(new THREE.BoxGeometry(2.31, 0.42, 2.31));
     const strapZGeo = trackGeo(new THREE.BoxGeometry(0.34, 1.76, 2.18));
     const strapXGeo = trackGeo(new THREE.BoxGeometry(2.18, 1.76, 0.34));
     const lidStrapZGeo = trackGeo(new THREE.BoxGeometry(0.34, 0.44, 2.34));
     const lidStrapXGeo = trackGeo(new THREE.BoxGeometry(2.34, 0.44, 0.34));
-    const outerLoopGeo = trackGeo(buildBowLoopGeometry(THREE, { length: 0.86, height: 0.54, width: 0.3, thickness: 0.026 }));
-    const innerLoopGeo = trackGeo(buildBowLoopGeometry(THREE, { length: 0.60, height: 0.42, width: 0.24, thickness: 0.022 }));
-    const tailGeo = trackGeo(buildBowTailGeometry(THREE, { length: 0.94, width: 0.24 }));
-    const knotGeo = trackGeo(new THREE.SphereGeometry(0.18, 18, 14));
+    const outerLoopGeo = trackGeo(buildBowLoopGeometry(THREE, { length: 0.88, height: 0.56, width: 0.30, thickness: 0.026 }));
+    const innerLoopGeo = trackGeo(buildBowLoopGeometry(THREE, { length: 0.62, height: 0.44, width: 0.24, thickness: 0.022 }));
+    const tailGeo = trackGeo(buildBowTailGeometry(THREE, { length: 0.96, width: 0.25 }));
+    const knotGeo = trackGeo(new THREE.SphereGeometry(0.19, 18, 14));
     const topCordGeo = trackGeo(new THREE.CylinderGeometry(0.012, 0.012, 1.24, 8));
     const dropCordGeo = trackGeo(new THREE.CylinderGeometry(0.011, 0.011, 0.40, 8));
-    const tagGeo = trackGeo(new THREE.BoxGeometry(0.96, 0.58, 0.022));
+    const tagGeo = trackGeo(new THREE.BoxGeometry(0.98, 0.60, 0.022));
+    const shadowGeo = trackGeo(new THREE.PlaneGeometry(3.75, 3.75));
+    const hitGeo = trackGeo(new THREE.BoxGeometry(2.7, 2.6, 2.7));
+    const hitMat = trackMat(new THREE.MeshBasicMaterial({ visible: false }));
 
-    // Cache wrapping/ribbon materials per wrapStyle
     const themeMats = new Map();
     function getThemeMats(styleId) {
       const theme = getWrapTheme(styleId);
@@ -1856,12 +2004,13 @@ export async function mountGiftShelf3D(items) {
       trackTex(map);
       trackTex(bumpMap);
       const ribbonTex = trackTex(createRibbonTexture(THREE, theme));
+      const shadowTex = trackTex(createContactShadowTexture(THREE, theme.paperA));
       const glowTex = trackTex(createGlowTexture(THREE, theme.glow, false));
       const paperMat = trackMat(new THREE.MeshStandardMaterial({
         map,
         bumpMap,
         bumpScale: 0.018,
-        roughness: 0.55,
+        roughness: 0.54,
         metalness: 0.06,
       }));
       const ribbonMat = trackMat(new THREE.MeshStandardMaterial({
@@ -1870,65 +2019,49 @@ export async function mountGiftShelf3D(items) {
         metalness: theme.ribbonMetal,
         side: THREE.DoubleSide,
       }));
-      const entry = { theme, paperMat, ribbonMat, glowTex };
+      const shadowMat = trackMat(new THREE.MeshBasicMaterial({
+        map: shadowTex,
+        transparent: true,
+        depthWrite: false,
+      }));
+      const entry = { theme, paperMat, ribbonMat, shadowMat, glowTex };
       themeMats.set(theme.id, entry);
       return entry;
     }
 
-    const entries = items.map((item, idx) => {
-      const canvas = document.createElement('canvas');
-      canvas.className = 'tree-box-canvas';
-      canvas.width = Math.round(RW_PX * dpr);
-      canvas.height = Math.round(RH_PX * dpr);
-      canvas.setAttribute('aria-hidden', 'true');
-      item.host.replaceChildren(canvas);
-      const ctx2d = canvas.getContext('2d');
+    // Build all 3D boxes standing solidly on the dark floor (y = 0)
+    const boxes = items.map((item, idx) => {
+      const { theme, paperMat, ribbonMat, shadowMat } = getThemeMats(item.wrapStyle);
+      const anchor = new THREE.Group();
+      scene.add(anchor);
 
-      const { theme, paperMat, ribbonMat, glowTex } = getThemeMats(item.wrapStyle);
-      const scene = new THREE.Scene();
+      // Grounded shadow + colored floor reflection directly under the box
+      const shadowDecal = new THREE.Mesh(shadowGeo, shadowMat);
+      shadowDecal.rotation.x = -Math.PI / 2;
+      shadowDecal.position.y = 0.012;
+      anchor.add(shadowDecal);
 
-      scene.add(new THREE.HemisphereLight('#fff5e4', '#1d3666', 0.95));
-      const key = new THREE.DirectionalLight('#fff2d6', 2.0);
-      key.position.set(4.5, 7.2, 5.2);
-      scene.add(key);
-      const rim = new THREE.DirectionalLight('#8ac3ff', 1.25);
-      rim.position.set(-5.0, 4.0, -4.4);
-      scene.add(rim);
-      const fill = new THREE.PointLight('#ffcf78', 1.15, 14);
-      fill.position.set(-2.2, 2.2, 3.6);
-      scene.add(fill);
-
-      const turntable = new THREE.Group();
-      scene.add(turntable);
-
-      const pedestal = new THREE.Mesh(pedestalGeo, snowMat);
-      pedestal.rotation.x = -Math.PI / 2;
-      pedestal.position.y = -0.02;
-      turntable.add(pedestal);
-
-      const root = new THREE.Group();
-      turntable.add(root);
+      // Box body group (sits solidly at y = 0; gently lifts only on hover/tap!)
+      const boxGroup = new THREE.Group();
+      anchor.add(boxGroup);
 
       const body = new THREE.Mesh(bodyGeo, paperMat);
       body.position.y = 1.75 / 2;
-      root.add(body);
-
       const strapZ = new THREE.Mesh(strapZGeo, ribbonMat);
       strapZ.position.y = 1.75 / 2;
       const strapX = new THREE.Mesh(strapXGeo, ribbonMat);
       strapX.position.y = 1.75 / 2;
-      root.add(strapZ, strapX);
+      boxGroup.add(body, strapZ, strapX);
 
       const lidGroup = new THREE.Group();
       lidGroup.position.y = 1.62;
-      root.add(lidGroup);
+      boxGroup.add(lidGroup);
+      lidGroup.add(
+        new THREE.Mesh(lidGeo, paperMat),
+        new THREE.Mesh(lidStrapZGeo, ribbonMat),
+        new THREE.Mesh(lidStrapXGeo, ribbonMat),
+      );
 
-      const lid = new THREE.Mesh(lidGeo, paperMat);
-      const lStrapZ = new THREE.Mesh(lidStrapZGeo, ribbonMat);
-      const lStrapX = new THREE.Mesh(lidStrapXGeo, ribbonMat);
-      lidGroup.add(lid, lStrapZ, lStrapX);
-
-      // Sculpted satin bow
       const bow = new THREE.Group();
       bow.position.y = 0.22;
       for (let i = 0; i < 4; i++) {
@@ -1951,7 +2084,7 @@ export async function mountGiftShelf3D(items) {
       bow.add(t1, t2, knot);
       lidGroup.add(bow);
 
-      // Dangling personalized gift tag
+      // Hanging personalized gift tag ("FOR <Name>")
       const tagPivot = new THREE.Group();
       tagPivot.position.set(0.42, 0.24, 1.18);
       const topCord = new THREE.Mesh(topCordGeo, goldTrimMat);
@@ -1961,7 +2094,7 @@ export async function mountGiftShelf3D(items) {
       dropCord.position.set(0.04, -0.17, 0.07);
       dropCord.rotation.set(0.28, 0, -0.16);
       const tagTex = trackTex(createGiftTagTexture(THREE, item.recipientName, null, item.senderName ?? null));
-      const tagFront = trackMat(new THREE.MeshStandardMaterial({ map: tagTex, roughness: 0.6 }));
+      const tagFront = trackMat(new THREE.MeshStandardMaterial({ map: tagTex, roughness: 0.58 }));
       const tagBack = trackMat(new THREE.MeshStandardMaterial({ color: '#faf0da', roughness: 0.75 }));
       const tagCard = new THREE.Mesh(tagGeo, [tagBack, tagBack, tagBack, tagBack, tagFront, tagBack]);
       tagCard.position.set(0.32, -0.50, 0.14);
@@ -1969,102 +2102,252 @@ export async function mountGiftShelf3D(items) {
       tagPivot.add(topCord, dropCord, tagCard);
       lidGroup.add(tagPivot);
 
-      // Subtle floating sparkles behind each box
-      const sparkles = [];
-      for (let s = 0; s < 6; s++) {
-        const smat = trackMat(new THREE.SpriteMaterial({
-          map: glowTex,
-          color: s % 2 === 0 ? '#ffe599' : '#b2daff',
-          transparent: true,
-          opacity: 0.28 + (s % 3) * 0.1,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-        }));
-        const sp = new THREE.Sprite(smat);
-        const ang = (s / 6) * Math.PI * 2 + idx;
-        const rad = 1.65 + (s % 3) * 0.25;
-        sp.position.set(Math.cos(ang) * rad, 0.6 + (s % 4) * 0.55, Math.sin(ang) * rad - 0.5);
-        const sc = 0.22 + (s % 3) * 0.08;
-        sp.scale.set(sc, sc, 1);
-        scene.add(sp);
-        sparkles.push({ sp, ang, rad, baseY: sp.position.y, phase: s * 1.3 + idx });
-      }
+      // Invisible generous raycast hit box for effortless tapping on iPad
+      const hitMesh = new THREE.Mesh(hitGeo, hitMat);
+      hitMesh.position.y = 1.25;
+      hitMesh.userData.giftIndex = idx;
+      anchor.add(hitMesh);
 
-      // Hover state from parent button card
-      let hovered = false;
-      const cardEl = item.host.closest('button, .tree-gift-card') || item.host;
-      const onEnter = () => { hovered = true; };
-      const onLeave = () => { hovered = false; };
-      cardEl.addEventListener('pointerenter', onEnter);
-      cardEl.addEventListener('pointerleave', onLeave);
+      // Subtle warm glow on the floor if this box is hovered (or already opened)
+      const spotLight = new THREE.PointLight(theme.glow, item.opened ? 0.55 : 0.25, 6);
+      spotLight.position.set(0, 1.8, 1.4);
+      anchor.add(spotLight);
 
       return {
-        scene,
-        turntable,
-        root,
+        idx,
+        item,
+        anchor,
+        boxGroup,
         tagPivot,
-        fill,
-        sparkles,
-        ctx2d,
-        canvas,
-        phase: idx * 1.45,
-        baseRotY: idx % 2 === 0 ? -0.32 : 0.26,
-        isHovered: () => hovered,
-        cleanupListeners() {
-          cardEl.removeEventListener('pointerenter', onEnter);
-          cardEl.removeEventListener('pointerleave', onLeave);
-        },
+        hitMesh,
+        spotLight,
+        baseRotY: 0,
+        baseScale: 1,
+        hoverAmt: 0,
+        phase: idx * 1.65,
       };
     });
+
+    // Ambient warm fairy sparkles floating gently above the dark floor
+    const warmGlowTex = trackTex(createGlowTexture(THREE, '#ffe094', false));
+    const starGlowTex = trackTex(createGlowTexture(THREE, '#ffeab0', true));
+    const fairies = [];
+    for (let i = 0; i < 24; i++) {
+      const mat = trackMat(new THREE.SpriteMaterial({
+        map: i % 3 === 0 ? starGlowTex : warmGlowTex,
+        color: i % 4 === 0 ? '#ffc4dc' : '#ffe29c',
+        transparent: true,
+        opacity: 0.18 + (i % 4) * 0.08,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }));
+      const sp = new THREE.Sprite(mat);
+      const x = ((i / 24) - 0.5) * 11;
+      const y = 0.4 + ((i * 0.83) % 3.6);
+      const z = -2.2 + ((i * 1.37) % 3.2);
+      sp.position.set(x, y, z);
+      const sc = 0.16 + (i % 4) * 0.09;
+      sp.scale.set(sc, sc, 1);
+      scene.add(sp);
+      fairies.push({ sp, baseY: y, baseX: x, phase: i * 1.2 });
+    }
+
+    // Arrange boxes naturally on the dark floor based on count & viewport aspect ratio!
+    const tmpProj = new THREE.Vector3();
+    let viewW = 800;
+    let viewH = 560;
+
+    function layoutBoxes() {
+      const n = boxes.length;
+      const aspect = viewW / Math.max(1, viewH);
+      const veryNarrow = viewW < 540;
+
+      let cols;
+      if (n === 1) cols = 1;
+      else if (n === 2) cols = veryNarrow ? 1 : 2;
+      else if (n === 3) cols = aspect < 1.05 ? 2 : 3;
+      else if (n === 4) cols = aspect > 1.55 ? 4 : 2;
+      else cols = veryNarrow ? 2 : Math.min(4, Math.ceil(n / 2));
+
+      const rows = Math.ceil(n / cols);
+      const spacingX = cols === 2 ? (aspect < 1 ? 2.85 : 3.25) : (cols === 3 ? 2.95 : 2.75);
+      const spacingZ = rows > 1 ? 4.4 : 3.2;
+
+      boxes.forEach((b, i) => {
+        const r = Math.floor(i / cols);
+        const inRow = Math.min(cols, n - r * cols);
+        const c = i - r * cols;
+        // On ultra-narrow phones with 2 boxes in 1 column, stagger left/right slightly so both stay visible!
+        let x = (c - (inRow - 1) / 2) * spacingX;
+        if (cols === 1 && rows > 1) x = r % 2 === 0 ? -0.55 : 0.55;
+        const staggerZ = rows === 1 ? (i % 2 === 0 ? 0.12 : -0.14) : (r - (rows - 1) / 2) * spacingZ;
+        const naturalScale = n === 2 ? (i === 0 ? 1.04 : 0.97) : (0.96 + ((i * 7) % 3) * 0.04);
+        const naturalAngle = cols === 1
+          ? (x < 0 ? 0.2 : -0.24)
+          : (x < -0.1 ? 0.24 : (x > 0.1 ? -0.26 : -0.14));
+
+        b.anchor.position.set(x, 0, staggerZ);
+        b.baseScale = naturalScale;
+        b.anchor.scale.setScalar(naturalScale);
+        b.baseRotY = naturalAngle;
+        b.boxGroup.rotation.y = naturalAngle;
+      });
+
+      // Fit camera generously so boxes look HUGE on iPad Landscape & Portrait without clipping!
+      const spanX = (cols - 1) * spacingX + 3.0;
+      const vFov = THREE.MathUtils.degToRad(camera.fov);
+      const hFov = 2 * Math.atan(Math.tan(vFov / 2) * aspect);
+      const distForWidth = (spanX / 2) / Math.tan(hFov / 2);
+      const targetHeight = rows === 1 ? 4.0 : 6.6;
+      const distForHeight = (targetHeight / 2) / Math.tan(vFov / 2);
+      const dist = Math.max(5.6, distForWidth * 1.1, distForHeight * 1.12);
+
+      const camY = rows === 1 ? Math.max(2.35, dist * 0.34) : Math.max(5.2, dist * 0.62);
+      const lookY = rows === 1 ? 0.82 : 0.45;
+      camera.position.set(0, camY, dist);
+      camera.lookAt(0, lookY, 0);
+      camera.updateMatrixWorld();
+
+      if (typeof onLayout === 'function') {
+        const coords = boxes.map((b) => {
+          // Project front-bottom floor spot right in front of each gift box!
+          tmpProj.set(b.anchor.position.x, -0.05, b.anchor.position.z + 1.38 * b.baseScale);
+          tmpProj.project(camera);
+          return {
+            idx: b.idx,
+            x: (tmpProj.x * 0.5 + 0.5) * viewW,
+            y: (-tmpProj.y * 0.5 + 0.5) * viewH,
+          };
+        });
+        onLayout(coords);
+      }
+    }
+
+    function resize() {
+      const rect = container.getBoundingClientRect();
+      viewW = Math.max(280, Math.floor(rect.width));
+      viewH = Math.max(320, Math.floor(rect.height));
+      renderer.setSize(viewW, viewH, false);
+      camera.aspect = viewW / viewH;
+      camera.updateProjectionMatrix();
+      layoutBoxes();
+    }
+
+    // Raycasting for direct hover & tap on any 3D gift box!
+    const raycaster = new THREE.Raycaster();
+    const pointerNdc = new THREE.Vector2();
+    const hitTargets = boxes.map((b) => b.hitMesh);
+    let hoveredIdx = -1;
+    let externalHoverIdx = -1;
+    let downX = 0;
+    let downY = 0;
+    let downIdx = -1;
+
+    function pickIndex(clientX, clientY) {
+      const rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return -1;
+      pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointerNdc, camera);
+      const hits = raycaster.intersectObjects(hitTargets, false);
+      return hits.length ? hits[0].object.userData.giftIndex : -1;
+    }
+
+    const onPointerMove = (e) => {
+      hoveredIdx = pickIndex(e.clientX, e.clientY);
+      canvas.style.cursor = hoveredIdx >= 0 ? 'pointer' : 'default';
+    };
+    const onPointerLeave = () => {
+      hoveredIdx = -1;
+      canvas.style.cursor = 'default';
+    };
+    const onPointerDown = (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      downX = e.clientX;
+      downY = e.clientY;
+      downIdx = pickIndex(e.clientX, e.clientY);
+    };
+    const onPointerUp = (e) => {
+      if (downIdx < 0) return;
+      const dist = Math.hypot(e.clientX - downX, e.clientY - downY);
+      const idx = downIdx;
+      downIdx = -1;
+      if (dist < 18 && typeof onSelect === 'function') {
+        onSelect(idx);
+      }
+    };
+
+    canvas.addEventListener('pointermove', onPointerMove);
+    canvas.addEventListener('pointerleave', onPointerLeave);
+    canvas.addEventListener('pointerdown', onPointerDown);
+    canvas.addEventListener('pointerup', onPointerUp);
+
+    resize();
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(resize) : null;
+    if (ro) ro.observe(container);
+    window.addEventListener('resize', resize);
 
     let destroyed = false;
     let rafId = null;
     let totalTime = 0;
     let lastTs = 0;
 
-    function renderFrame(dt) {
-      totalTime += dt;
-      for (const e of entries) {
-        const t = totalTime + e.phase;
-        const hov = e.isHovered() ? 1 : 0;
-        // Gentle inviting sway so the gift tag stays easy to read from across the room!
-        e.turntable.rotation.y = e.baseRotY + Math.sin(t * 0.55) * 0.26 + hov * 0.14;
-        e.turntable.rotation.x = 0.06 + hov * 0.05;
-        const targetY = Math.sin(t * 1.9) * 0.055 + hov * 0.11;
-        e.root.position.y += (targetY - e.root.position.y) * Math.min(1, dt * 8 || 1);
-        e.tagPivot.rotation.z = Math.sin(t * 2.3) * 0.06;
-        e.fill.position.x = Math.cos(t * 0.65) * 3.0;
-        e.fill.position.z = Math.sin(t * 0.65) * 3.0 + 1.2;
-        for (const sk of e.sparkles) {
-          sk.sp.position.y = sk.baseY + Math.sin(t * 1.2 + sk.phase) * 0.18;
-        }
-        renderer.render(e.scene, camera);
-        e.ctx2d.clearRect(0, 0, e.canvas.width, e.canvas.height);
-        e.ctx2d.drawImage(renderer.domElement, 0, 0, e.canvas.width, e.canvas.height);
-      }
-    }
-
-    function loop(ts) {
+    function animate(ts) {
       if (destroyed) return;
-      rafId = requestAnimationFrame(loop);
+      rafId = requestAnimationFrame(animate);
       const dt = lastTs ? Math.min(0.05, (ts - lastTs) / 1000) : 0.016;
       lastTs = ts;
       if (document.visibilityState === 'hidden') return;
-      renderFrame(dt);
+      totalTime += dt;
+
+      // Gentle breathing Christmas light glint across ribbons & floor
+      shimmerLight.position.x = Math.sin(totalTime * 0.55) * 4.5;
+      treeGlow.intensity = 1.3 + Math.sin(totalTime * 1.4) * 0.25;
+
+      if (!reduceMotion) {
+        for (const f of fairies) {
+          f.sp.position.y = f.baseY + Math.sin(totalTime * 0.9 + f.phase) * 0.22;
+          f.sp.position.x = f.baseX + Math.cos(totalTime * 0.5 + f.phase) * 0.16;
+        }
+      }
+
+      const activeHover = externalHoverIdx >= 0 ? externalHoverIdx : hoveredIdx;
+      for (const b of boxes) {
+        const isHov = b.idx === activeHover ? 1 : 0;
+        b.hoverAmt += (isHov - b.hoverAmt) * Math.min(1, dt * 10);
+
+        // Grounded solidly on the dark floor (y = 0); gently lifts with excitement on hover!
+        b.boxGroup.position.y = b.hoverAmt * 0.16;
+        const wiggle = !reduceMotion ? Math.sin(totalTime * 0.65 + b.phase) * 0.04 : 0;
+        b.boxGroup.rotation.y = b.baseRotY + wiggle + b.hoverAmt * 0.12;
+        b.boxGroup.rotation.z = b.hoverAmt * Math.sin(totalTime * 8) * 0.025;
+        b.tagPivot.rotation.z = !reduceMotion ? Math.sin(totalTime * 2.1 + b.phase) * 0.055 : 0;
+        b.spotLight.intensity = (b.item.opened ? 0.55 : 0.28) + b.hoverAmt * 1.1;
+      }
+
+      renderer.render(scene, camera);
     }
 
     if (reduceMotion) {
-      renderFrame(0.016);
+      renderer.render(scene, camera);
     } else {
-      rafId = requestAnimationFrame(loop);
+      rafId = requestAnimationFrame(animate);
     }
 
     return {
       engine: 'webgl',
+      setHoverIndex(idx) {
+        externalHoverIdx = typeof idx === 'number' ? idx : -1;
+      },
       destroy() {
         destroyed = true;
         if (rafId) cancelAnimationFrame(rafId);
-        entries.forEach((e) => e.cleanupListeners());
+        if (ro) ro.disconnect();
+        window.removeEventListener('resize', resize);
+        canvas.removeEventListener('pointermove', onPointerMove);
+        canvas.removeEventListener('pointerleave', onPointerLeave);
+        canvas.removeEventListener('pointerdown', onPointerDown);
+        canvas.removeEventListener('pointerup', onPointerUp);
         disposableGeos.forEach((g) => g.dispose());
         disposableMats.forEach((m) => m.dispose());
         disposableTexs.forEach((t) => t.dispose());
@@ -2072,11 +2355,14 @@ export async function mountGiftShelf3D(items) {
       },
     };
   } catch (err) {
-    console.warn('WebGL 3D shelf unavailable, using CSS 3D fallback:', err);
-    items.forEach((item) => {
+    console.warn('WebGL 3D floor unavailable, using CSS 3D fallback:', err);
+    const wrap = document.createElement('div');
+    wrap.className = 'tree-floor-fallback';
+    items.forEach((item, idx) => {
       const theme = getWrapTheme(item.wrapStyle);
-      const box = document.createElement('div');
-      box.className = `css3d-stage css3d-stage--${theme.id} css3d-stage--mini`;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `css3d-stage css3d-stage--${theme.id} tree-floor-fallback__item`;
       const cube = document.createElement('div');
       cube.className = 'css3d-box';
       for (const f of ['front', 'back', 'left', 'right', 'bottom']) {
@@ -2090,9 +2376,14 @@ export async function mountGiftShelf3D(items) {
       bow.className = 'css3d-bow';
       lid.append(bow);
       cube.append(lid);
-      box.append(cube);
-      item.host.replaceChildren(box);
+      const tag = document.createElement('div');
+      tag.className = 'css3d-tag';
+      tag.textContent = item.recipientName;
+      btn.append(cube, tag);
+      btn.addEventListener('click', () => { if (typeof onSelect === 'function') onSelect(idx); });
+      wrap.append(btn);
     });
-    return { engine: 'css3d', destroy() {} };
+    container.replaceChildren(wrap);
+    return { engine: 'css3d', setHoverIndex() {}, destroy() {} };
   }
 }

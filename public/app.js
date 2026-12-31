@@ -2194,14 +2194,16 @@ async function treeDisplayView({ id, token }) {
     document.body.classList.remove('is-gift-page', 'is-tree-display');
   });
 
-  // Top compact floating bar
+  // Ultra-minimal whisper-quiet floating corner controls (so the iPad under the tree
+  // feels like a real magical floor scene rather than a cluttered web app).
   const soundIcon = icon('volume-up-fill');
   const soundBtn = h('button', {
     type: 'button',
-    class: 'btn btn-sm gift-topbar__btn',
+    class: 'btn tree-icon-btn',
     'aria-pressed': 'false',
-    title: 'Toggle festive sound effects',
-  }, soundIcon, h('span', { class: 'd-none d-sm-inline ms-1', text: 'Sound' }));
+    'aria-label': 'Toggle festive sound effects',
+    title: 'Sound',
+  }, soundIcon);
   soundBtn.addEventListener('click', () => {
     muted = !muted;
     if (unwrapCtrl) unwrapCtrl.setMuted(muted);
@@ -2210,12 +2212,12 @@ async function treeDisplayView({ id, token }) {
   });
 
   const canFs = Boolean(document.documentElement.requestFullscreen);
-  const fsIcon = icon('arrows-fullscreen');
   const fsBtn = canFs ? h('button', {
     type: 'button',
-    class: 'btn btn-sm gift-topbar__btn',
-    title: 'Toggle fullscreen',
-  }, fsIcon, h('span', { class: 'd-none d-md-inline ms-1', text: 'Fullscreen' })) : null;
+    class: 'btn tree-icon-btn',
+    'aria-label': 'Toggle fullscreen',
+    title: 'Fullscreen',
+  }, icon('arrows-fullscreen')) : null;
   if (fsBtn) {
     fsBtn.addEventListener('click', async () => {
       try {
@@ -2227,26 +2229,26 @@ async function treeDisplayView({ id, token }) {
 
   const backToShelfBtn = h('button', {
     type: 'button',
-    class: 'btn btn-sm gift-topbar__btn gift-topbar__brand d-none',
+    class: 'btn tree-pill-btn d-none',
   }, icon('arrow-left', 'me-1'), 'All gifts');
 
   const topReplayBtn = h('button', {
     type: 'button',
-    class: 'btn btn-sm gift-topbar__btn d-none',
-    title: 'Replay 3D unwrapping',
-  }, icon('arrow-counterclockwise'), h('span', { class: 'd-none d-sm-inline ms-1', text: 'Replay' }));
+    class: 'btn tree-icon-btn d-none',
+    'aria-label': 'Replay 3D unwrapping',
+    title: 'Replay',
+  }, icon('arrow-counterclockwise'));
 
-  const brandBadge = h('span', { class: 'gift-topbar__brand-static' }, icon('tree-fill', 'me-1'), tree.title);
   const editLink = role === 'edit'
-    ? h('a', { class: 'btn btn-sm gift-topbar__btn', href: withBase(`/tree/${enc(tree.id)}/edit/${enc(token)}`) }, icon('pencil', 'me-1'), 'Edit')
+    ? h('a', { class: 'btn tree-icon-btn', href: withBase(`/tree/${enc(tree.id)}/edit/${enc(token)}`), 'aria-label': 'Edit gifts', title: 'Edit gifts' }, icon('pencil'))
     : null;
 
-  const topbar = h('div', { class: 'gift-topbar' },
-    h('div', { class: 'd-flex align-items-center gap-2 min-w-0' }, backToShelfBtn, brandBadge),
+  const cornerBar = h('div', { class: 'tree-corner-bar' },
+    h('div', { class: 'd-flex align-items-center gap-2' }, backToShelfBtn),
     h('div', { class: 'd-flex align-items-center gap-2' }, topReplayBtn, editLink, fsBtn, soundBtn));
 
   const bodyHost = h('div', { class: 'tree-body-host' });
-  const root = h('div', { class: 'gift-experience tree-experience' }, topbar, bodyHost);
+  const root = h('div', { class: 'tree-experience' }, cornerBar, bodyHost);
 
   const engineUrl = new URL('gift3d.js', document.baseURI).href;
 
@@ -2256,65 +2258,74 @@ async function treeDisplayView({ id, token }) {
     if (shelfCtrl) { shelfCtrl.destroy(); shelfCtrl = null; }
     backToShelfBtn.classList.add('d-none');
     topReplayBtn.classList.add('d-none');
-    brandBadge.classList.remove('d-none');
 
-    const hero = h('div', { class: 'gift-hero tree-hero' },
-      h('div', { class: 'gift-hero__eyebrow' }, icon('stars', 'me-1'), 'Under the Christmas Tree'),
-      h('h1', { class: 'gift-hero__title', text: tree.title }),
-      h('p', { class: 'gift-hero__sub', text: tree.subtitle || 'Tap your gift box to untie the ribbon and unwrap it!' }));
+    const header = h('div', { class: 'tree-floor-header' },
+      h('h1', { class: 'tree-floor-header__title', text: tree.title }),
+      tree.subtitle ? h('p', { class: 'tree-floor-header__sub', text: tree.subtitle }) : null);
 
-    const grid = h('div', { class: `tree-grid tree-grid--count-${Math.min(gifts.length, 4)}` });
-    const shelfItems = [];
+    const canvasHost = h('div', { class: 'tree-floor-canvas-host' },
+      h('div', { class: 'gift-stage-loading' },
+        h('div', { class: 'spinner-border text-light', 'aria-hidden': 'true' }),
+        h('div', { class: 'mt-2 small', text: 'Placing gifts under the tree…' })));
 
-    for (const g of gifts) {
-      const stageHost = h('div', { class: 'tree-gift-card__stage' },
-        h('div', { class: 'gift-stage-loading' }, h('div', { class: 'spinner-border spinner-border-sm text-light', 'aria-hidden': 'true' })));
+    const labelsLayer = h('div', { class: 'tree-floor-labels' });
+    const labelButtons = gifts.map((g, idx) => {
       const opened = Boolean(g.openedAt);
-
-      const card = h('button', {
+      const btn = h('button', {
         type: 'button',
-        class: `tree-gift-card tree-gift-card--${g.wrapStyle || 'crimson'}${opened ? ' is-opened' : ''}`,
+        class: `tree-floor-label${opened ? ' is-opened' : ''}`,
         'aria-label': `Open gift for ${g.recipientName}`,
       },
-      h('div', { class: 'tree-gift-card__top' },
-        opened
-          ? h('span', { class: 'tree-status-pill tree-status-pill--done' }, icon('check-circle-fill', 'me-1'), 'Opened')
-          : h('span', { class: 'tree-status-pill' }, icon('stars', 'me-1'), 'Wrapped')),
-      stageHost,
-      h('div', { class: 'tree-nameplate' },
-        h('span', { class: 'tree-nameplate__for', text: 'For' }),
-        h('span', { class: 'tree-nameplate__name', text: g.recipientName }),
-        g.senderName ? h('span', { class: 'tree-nameplate__from', text: `From ${g.senderName}` }) : null),
-      h('div', { class: 'tree-gift-card__cta' },
-        icon(opened ? 'arrow-counterclockwise' : 'gift-fill', 'me-1'),
-        opened ? 'Open again' : 'Tap to unwrap'));
+      h('span', { class: 'tree-floor-label__name' },
+        g.recipientName,
+        opened ? icon('check-circle-fill', 'ms-2 tree-floor-label__check') : null),
+      g.senderName ? h('span', { class: 'tree-floor-label__from', text: `From ${g.senderName}` }) : null);
 
-      card.addEventListener('click', () => openBoxFocus(g));
-      grid.append(card);
-      shelfItems.push({
-        host: stageHost,
-        wrapStyle: g.wrapStyle,
-        recipientName: g.recipientName,
-        senderName: g.senderName ?? null,
-        opened,
-      });
-    }
+      btn.addEventListener('click', () => openBoxFocus(g));
+      btn.addEventListener('pointerenter', () => { if (shelfCtrl) shelfCtrl.setHoverIndex(idx); });
+      btn.addEventListener('pointerleave', () => { if (shelfCtrl) shelfCtrl.setHoverIndex(-1); });
+      labelsLayer.append(btn);
+      return btn;
+    });
 
-    bodyHost.replaceChildren(hero, grid);
+    const floorStage = h('div', { class: 'tree-floor-stage' }, canvasHost, labelsLayer);
+    bodyHost.replaceChildren(header, floorStage);
 
-    // Mount single shared WebGL 3D renderer for all boxes on the shelf
+    const floorItems = gifts.map((g) => ({
+      wrapStyle: g.wrapStyle,
+      recipientName: g.recipientName,
+      senderName: g.senderName ?? null,
+      opened: Boolean(g.openedAt),
+    }));
+
     const mountToken = Symbol();
     bodyHost._mountToken = mountToken;
     import(engineUrl).then(async (mod) => {
       if (destroyed || bodyHost._mountToken !== mountToken) return;
       await new Promise((r) => requestAnimationFrame(r));
       if (destroyed || bodyHost._mountToken !== mountToken) return;
-      shelfCtrl = await mod.mountGiftShelf3D(shelfItems);
+      shelfCtrl = await mod.mountGiftFloor3D(canvasHost, floorItems, {
+        onSelect: (idx) => {
+          if (gifts[idx]) openBoxFocus(gifts[idx]);
+        },
+        onLayout: (coords) => {
+          labelsLayer.classList.add('is-projected');
+          for (const c of coords) {
+            const el = labelButtons[c.idx];
+            if (!el) continue;
+            el.style.left = `${Math.round(c.x)}px`;
+            el.style.top = `${Math.round(c.y)}px`;
+          }
+        },
+      });
       if (destroyed || bodyHost._mountToken !== mountToken) {
         shelfCtrl.destroy();
         shelfCtrl = null;
       }
-    }).catch((err) => console.error('Failed to mount 3D gift shelf:', err));
+      if (shelfCtrl && shelfCtrl.engine === 'css3d') {
+        labelsLayer.classList.add('d-none');
+      }
+    }).catch((err) => console.error('Failed to mount 3D gift floor:', err));
   }
 
   function openBoxFocus(gift) {
@@ -2322,7 +2333,6 @@ async function treeDisplayView({ id, token }) {
     if (shelfCtrl) { shelfCtrl.destroy(); shelfCtrl = null; }
     if (unwrapCtrl) { unwrapCtrl.destroy(); unwrapCtrl = null; }
     backToShelfBtn.classList.remove('d-none');
-    brandBadge.classList.add('d-none');
 
     let openedSent = false;
     const fromLabel = gift.senderName ? `From ${gift.senderName}` : 'A special gift for you';
@@ -2339,7 +2349,7 @@ async function treeDisplayView({ id, token }) {
         h('div', { class: 'mt-2 small', text: 'Preparing your 3D gift…' })));
     const dragHint = h('div', { class: 'gift-stage-hint', 'aria-hidden': 'true' },
       icon('arrows-move', 'me-1'), 'Drag to spin · Tap to unwrap');
-    const stageWrap = h('div', { class: `gift-stage-wrap gift-stage-wrap--${gift.wrapStyle || 'crimson'}` },
+    const stageWrap = h('div', { class: `gift-stage-wrap gift-stage-wrap--darkfloor gift-stage-wrap--${gift.wrapStyle || 'crimson'}` },
       canvasHost, dragHint);
 
     const step1 = h('span', { class: 'gift-step gift-step--active' }, icon('1-circle-fill', 'me-1'), 'Untie ribbon');
@@ -2412,7 +2422,7 @@ async function treeDisplayView({ id, token }) {
           cardBackBtn,
           cardReplayBtn)));
 
-    bodyHost.replaceChildren(hero, stageWrap, controls, revealCardEl);
+    bodyHost.replaceChildren(h('div', { class: 'gift-experience tree-unwrap-focus' }, hero, stageWrap, controls, revealCardEl));
     window.scrollTo({ top: 0, behavior: 'smooth' });
 
     function syncStage(stage) {
@@ -2480,6 +2490,7 @@ async function treeDisplayView({ id, token }) {
         recipientName: gift.recipientName,
         senderName: gift.senderName ?? null,
         groupName: tree.title,
+        darkFloor: true,
         onStageChange: syncStage,
       });
       if (destroyed || bodyHost._mountToken !== mountToken) {
