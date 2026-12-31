@@ -48,6 +48,7 @@ export async function updateGroup(db, id, fields) {
 
 export async function deleteGroup(db, id) {
   await db.batch([
+    db.prepare('DELETE FROM gifts WHERE group_id = ?1').bind(id),
     db.prepare('DELETE FROM messages WHERE group_id = ?1').bind(id),
     db.prepare('DELETE FROM exclusions WHERE group_id = ?1').bind(id),
     db.prepare('DELETE FROM participants WHERE group_id = ?1').bind(id),
@@ -190,6 +191,9 @@ export async function updateParticipant(db, groupId, pid, fields) {
 export async function deleteParticipant(db, groupId, pid) {
   await db.batch([
     db
+      .prepare('DELETE FROM gifts WHERE group_id = ?1 AND (santa_id = ?2 OR giftee_id = ?2)')
+      .bind(groupId, pid),
+    db
       .prepare('DELETE FROM exclusions WHERE group_id = ?1 AND (a_id = ?2 OR b_id = ?2)')
       .bind(groupId, pid),
     db
@@ -300,6 +304,7 @@ export async function purgeExpiredGroups(db, cutoffDate, cutoffIso, limit = 200)
 
 export async function resetDraw(db, groupId) {
   await db.batch([
+    db.prepare('DELETE FROM gifts WHERE group_id = ?1').bind(groupId),
     db.prepare('DELETE FROM messages WHERE group_id = ?1').bind(groupId),
     db
       .prepare(
@@ -370,4 +375,106 @@ export async function insertMessage(db, m) {
     .bind(m.groupId, m.santaId, m.gifteeId, m.fromRole, m.body, m.createdAt)
     .first();
   return row;
+}
+
+// ---------- gifts ----------
+
+export async function getGiftById(db, groupId, giftId) {
+  return db
+    .prepare('SELECT * FROM gifts WHERE group_id = ?1 AND id = ?2')
+    .bind(groupId, giftId)
+    .first();
+}
+
+export async function getGiftBySanta(db, groupId, santaId) {
+  return db
+    .prepare('SELECT * FROM gifts WHERE group_id = ?1 AND santa_id = ?2')
+    .bind(groupId, santaId)
+    .first();
+}
+
+export async function getGiftByGiftee(db, groupId, gifteeId) {
+  return db
+    .prepare('SELECT * FROM gifts WHERE group_id = ?1 AND giftee_id = ?2')
+    .bind(groupId, gifteeId)
+    .first();
+}
+
+export async function getGiftByTokenHash(db, groupId, tokenHash) {
+  return db
+    .prepare(
+      'SELECT * FROM gifts WHERE group_id = ?1 AND (token_hash = ?2 OR email_token_hash = ?2)',
+    )
+    .bind(groupId, tokenHash)
+    .first();
+}
+
+/**
+ * Inserts a gift only while the group is drawn and the santa->giftee pair matches.
+ * Returns the new row, or null if the group is no longer drawn.
+ * Throws on UNIQUE violation if this santa already sent a gift.
+ */
+export async function createGift(db, g) {
+  const res = await db
+    .prepare(
+      `INSERT INTO gifts (id, group_id, santa_id, giftee_id, token_hash, title, message, gift_url, wrap_style, created_at, updated_at)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+       WHERE EXISTS (SELECT 1 FROM groups WHERE id = ?2 AND status = 'drawn')`,
+    )
+    .bind(
+      g.id,
+      g.groupId,
+      g.santaId,
+      g.gifteeId,
+      g.tokenHash,
+      g.title ?? null,
+      g.message,
+      g.giftUrl ?? null,
+      g.wrapStyle || 'crimson',
+      g.createdAt,
+      g.updatedAt,
+    )
+    .run();
+  if (!res.meta || res.meta.changes === 0) return null;
+  return getGiftById(db, g.groupId, g.id);
+}
+
+/** fields: subset of {title, message, gift_url, wrap_style, updated_at}. */
+export async function updateGift(db, groupId, giftId, fields) {
+  const cols = Object.keys(fields);
+  if (cols.length === 0) return getGiftById(db, groupId, giftId);
+  const sets = cols.map((c, i) => `${c} = ?${i + 3}`).join(', ');
+  await db
+    .prepare(`UPDATE gifts SET ${sets} WHERE group_id = ?1 AND id = ?2`)
+    .bind(groupId, giftId, ...cols.map((c) => fields[c]))
+    .run();
+  return getGiftById(db, groupId, giftId);
+}
+
+export async function setGiftEmailTokenHash(db, groupId, giftId, hash, updatedAt) {
+  await db
+    .prepare(
+      'UPDATE gifts SET email_token_hash = ?3, updated_at = ?4 WHERE group_id = ?1 AND id = ?2',
+    )
+    .bind(groupId, giftId, hash, updatedAt)
+    .run();
+  return getGiftById(db, groupId, giftId);
+}
+
+export async function markGiftEmailed(db, groupId, giftId, at) {
+  await db
+    .prepare('UPDATE gifts SET emailed_at = ?3 WHERE group_id = ?1 AND id = ?2')
+    .bind(groupId, giftId, at)
+    .run();
+  return getGiftById(db, groupId, giftId);
+}
+
+export async function markGiftOpened(db, groupId, giftId, at) {
+  await db
+    .prepare(
+      'UPDATE gifts SET opened_at = COALESCE(opened_at, ?3) WHERE group_id = ?1 AND id = ?2',
+    )
+    .bind(groupId, giftId, at)
+    .run();
+  return getGiftById(db, groupId, giftId);
 }

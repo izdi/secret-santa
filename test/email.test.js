@@ -7,6 +7,8 @@ import {
   emailEnabled,
   escapeHtml,
   formatDate,
+  giftEmail,
+  giftLink,
   organizerEmail,
   sendMail,
   welcomeEmail,
@@ -83,6 +85,28 @@ test('organizer summary and cancellation emails', () => {
   assert.equal(c.subject, 'We couldn\'t draw names for Office <Elves> & "Friends"');
   assert.match(c.text, /because of the exclusions: Everyone must keep at least two people/);
   assert.match(c.text, /automatic draw has been switched off/);
+});
+
+test('gift email carries the 3D gift unwrap link, escapes user content, and keeps Santa anonymous', () => {
+  const giftToken = 'gft_' + 'z'.repeat(39);
+  const giftee = { id: 'p2', name: 'Nina <3' };
+  const expectedUrl = `${base}/g/abc123def4/gift/${giftToken}`;
+  assert.equal(giftLink(base, group.id, giftToken), expectedUrl);
+
+  const m = giftEmail({ base, group, giftee, giftToken, title: 'Warm <socks> & cocoa' });
+  assert.equal(m.subject, 'Your Secret Santa sent you a gift: Office <Elves> & "Friends"');
+  assert.match(m.text, /Hi Nina <3!/);
+  assert.match(m.text, /Gift tag: "Warm <socks> & cocoa"/);
+  assert.match(m.text, new RegExp(expectedUrl));
+  assert.match(m.html, new RegExp(`href="${expectedUrl}"`));
+  assert.match(m.html, /Unwrap my gift/);
+  assert.ok(!m.html.includes('Nina <3'));
+  assert.ok(m.html.includes('Nina &lt;3'));
+  assert.ok(m.html.includes('Warm &lt;socks&gt; &amp; cocoa'));
+  assert.ok(!m.html.includes('<socks>'));
+
+  const untitled = giftEmail({ base, group, giftee: { id: 'p3', name: 'Bob' }, giftToken, title: null });
+  assert.ok(!untitled.text.includes('Gift tag:'));
 });
 
 test('sendMail returns true on success, false (never throws) on failure, and is a no-op when disabled', async () => {

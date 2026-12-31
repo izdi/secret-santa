@@ -16,12 +16,17 @@ export const LIMITS = Object.freeze({
   participantName: 40,
   wishlist: 1000,
   messageBody: 500,
+  giftTitle: 80,
+  giftMessage: 2000,
+  giftUrl: 1000,
   maxParticipants: 100,
   maxMessagesPerThread: 50,
   maxExclusions: 500,
   bodyBytes: 16 * 1024,
   email: 254,
 });
+
+export const WRAP_STYLES = Object.freeze(['crimson', 'emerald', 'midnight', 'gold']);
 
 const GROUP_ID_RE = /^[a-z0-9]{10}$/;
 const PARTICIPANT_ID_RE = /^[A-Za-z0-9_-]{16}$/;
@@ -178,6 +183,37 @@ export function requiredEmail(value, label = 'Email', message = `${label} is req
   const email = optionalEmail(value, label);
   if (!email) throw new ValidationError(message);
   return email;
+}
+
+/** Wrapping paper theme for the 3D gift box; defaults to 'crimson'. */
+export function wrapStyle(value) {
+  if (value === undefined || value === null || value === '') return 'crimson';
+  if (typeof value !== 'string') throw new ValidationError('Wrap style must be a string');
+  const s = value.trim().toLowerCase();
+  if (!WRAP_STYLES.includes(s)) {
+    throw new ValidationError(`Wrap style must be one of: ${WRAP_STYLES.join(', ')}`);
+  }
+  return s;
+}
+
+/** Optional http(s) URL; rejects javascript:/data: and malformed links. */
+export function optionalHttpUrl(value, label = 'Gift link', max = LIMITS.giftUrl) {
+  if (value === undefined || value === null) return null;
+  const s = singleLine(value, label, max, false);
+  if (s === null) return null;
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch {
+    throw new ValidationError(`${label} must be a valid link starting with https:// or http://`);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new ValidationError(`${label} must start with https:// or http://`);
+  }
+  if (!parsed.hostname) {
+    throw new ValidationError(`${label} must include a host name`);
+  }
+  return parsed.href;
 }
 
 export function isGroupId(value) {

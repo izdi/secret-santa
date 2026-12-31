@@ -17,6 +17,7 @@ import {
   nameKey,
   optionalDate,
   optionalEmail,
+  optionalHttpUrl,
   requiredEmail,
   optionalFutureDate,
   optionalText,
@@ -24,6 +25,7 @@ import {
   requiredText,
   singleLine,
   todayUtc,
+  wrapStyle,
 } from './validate.js';
 
 const PARTICIPANT_ID_ALPHABET =
@@ -93,13 +95,51 @@ function meView(p) {
   return { id: p.id, name: p.name, wishlist: p.wishlist ?? null, email: p.email ?? null };
 }
 
-/** What a santa may see about their giftee: name and wishlist only. */
+/** What a santa may see about their giftee: name, wishlist, and whether email is set (never the address). */
 function gifteeView(p) {
-  return { id: p.id, name: p.name, wishlist: p.wishlist ?? null };
+  return { id: p.id, name: p.name, wishlist: p.wishlist ?? null, hasEmail: Boolean(p.email) };
 }
 
 function messageView(m) {
   return { id: m.id, fromRole: m.from_role, body: m.body, createdAt: m.created_at };
+}
+
+function sentGiftView(g) {
+  return {
+    id: g.id,
+    title: g.title ?? null,
+    message: g.message,
+    giftUrl: g.gift_url ?? null,
+    wrapStyle: g.wrap_style || 'crimson',
+    createdAt: g.created_at,
+    updatedAt: g.updated_at,
+    emailedAt: g.emailed_at ?? null,
+    openedAt: g.opened_at ?? null,
+  };
+}
+
+function receivedGiftSummaryView(g) {
+  return {
+    id: g.id,
+    wrapStyle: g.wrap_style || 'crimson',
+    createdAt: g.created_at,
+    updatedAt: g.updated_at,
+    openedAt: g.opened_at ?? null,
+  };
+}
+
+function giftRevealView(g, recipientName) {
+  return {
+    id: g.id,
+    recipientName,
+    title: g.title ?? null,
+    message: g.message,
+    giftUrl: g.gift_url ?? null,
+    wrapStyle: g.wrap_style || 'crimson',
+    createdAt: g.created_at,
+    updatedAt: g.updated_at,
+    openedAt: g.opened_at ?? null,
+  };
 }
 
 // ---------- auth ----------
@@ -404,12 +444,26 @@ async function deleteGroup(env, group) {
 
 async function me(env, group, p) {
   let giftee = null;
-  if (group.status === 'drawn' && p.giftee_id) {
-    const g = await db.getParticipantById(env.DB, group.id, p.giftee_id);
+  let sentGift = null;
+  let receivedGift = null;
+  if (group.status === 'drawn') {
+    const [g, sent, received] = await Promise.all([
+      p.giftee_id ? db.getParticipantById(env.DB, group.id, p.giftee_id) : null,
+      db.getGiftBySanta(env.DB, group.id, p.id),
+      db.getGiftByGiftee(env.DB, group.id, p.id),
+    ]);
     if (g) giftee = gifteeView(g);
+    if (sent) sentGift = sentGiftView(sent);
+    if (received) receivedGift = receivedGiftSummaryView(received);
   }
   const exclusionCount = await db.countExclusions(env.DB, group.id);
-  return json({ group: publicGroup(env, group, { exclusionCount }), me: meView(p), giftee });
+  return json({
+    group: publicGroup(env, group, { exclusionCount }),
+    me: meView(p),
+    giftee,
+    sentGift,
+    receivedGift,
+  });
 }
 
 async function patchMe(request, env, group, p) {
@@ -486,6 +540,194 @@ async function postMyMessage(request, env, group, p) {
     createdAt: db.nowIso(),
   });
   return json({ message: messageView(m) }, 201);
+}
+
+// ---------- gifts ----------
+
+async function deliverGiftEmail(env, { group, giftee, gift, giftToken }) {
+  if (!mail.emailEnabled(env)) {
+    return { emailSent: false, emailStatus: 'disabled', gift };
+  }
+  if (!giftee || !giftee.email) {
+    return { emailSent: false, emailStatus: 'no_recipient_email', gift };
+  }
+  const msg = mail.giftEmail({
+    base: mail.publicUrl(env),
+    group,
+    giftee,
+    giftToken,
+    title: gift.title,
+  });
+  const sent = await mail.sendMail(env, { to: giftee.email, ...msg });
+  if (!sent) {
+    return { emailSent: false, emailStatus: 'failed', gift };
+  }
+  const updated = await db.markGiftEmailed(env.DB, group.id, gift.id, db.nowIso());
+  return { emailSent: true, emailStatus: 'sent', gift: updated || gift };
+}
+
+async function createMyGift(request, env, group, p) {
+  if (group.status !== 'drawn') throw new HttpError(409, 'Gifts open once names are drawn');
+  if (!p.giftee_id) throw new HttpError(409, 'You have no giftee yet');
+  const existing = await db.getGiftBySanta(env.DB, group.id, p.id);
+  if (existing) throw new HttpError(409, 'You already wrapped a gift; edit it instead');
+
+  const body = await readJsonBody(request);
+  const title = singleLine(body.title, 'Gift title', LIMITS.giftTitle);
+  const message = requiredText(body.message, 'Gift message', LIMITS.giftMessage);
+  const giftUrl = optionalHttpUrl(body.giftUrl, 'Gift link', LIMITS.giftUrl);
+  const style = wrapStyle(body.wrapStyle);
+
+  const giftToken = randomToken();
+  const tokenHash = await sha256Hex(giftToken);
+  const now = db.nowIso();
+
+  let gift;
+  try {
+    gift = await db.createGift(env.DB, {
+      id: randomId(16, PARTICIPANT_ID_ALPHABET),
+      groupId: group.id,
+      santaId: p.id,
+      gifteeId: p.giftee_id,
+      tokenHash,
+      title,
+      message,
+      giftUrl,
+      wrapStyle: style,
+      createdAt: now,
+      updatedAt: now,
+    });
+  } catch (e) {
+    if (UNIQUE_RE.test(String(e?.message))) {
+      throw new HttpError(409, 'You already wrapped a gift; edit it instead');
+    }
+    throw e;
+  }
+  if (!gift) throw new HttpError(409, 'The draw was reset; gifts are closed');
+
+  const giftee = await db.getParticipantById(env.DB, group.id, p.giftee_id);
+  const delivery = await deliverGiftEmail(env, { group, giftee, gift, giftToken });
+  return json(
+    {
+      gift: sentGiftView(delivery.gift),
+      giftToken,
+      emailSent: delivery.emailSent,
+      emailStatus: delivery.emailStatus,
+    },
+    201,
+  );
+}
+
+async function patchMyGift(request, env, group, p) {
+  if (group.status !== 'drawn') throw new HttpError(409, 'Gifts open once names are drawn');
+  const existing = await db.getGiftBySanta(env.DB, group.id, p.id);
+  if (!existing) throw new HttpError(404, 'You have not wrapped a gift yet');
+
+  const body = await readJsonBody(request);
+  const fields = {};
+  if ('title' in body) fields.title = singleLine(body.title, 'Gift title', LIMITS.giftTitle);
+  if ('message' in body) fields.message = requiredText(body.message, 'Gift message', LIMITS.giftMessage);
+  if ('giftUrl' in body) fields.gift_url = optionalHttpUrl(body.giftUrl, 'Gift link', LIMITS.giftUrl);
+  if ('wrapStyle' in body) fields.wrap_style = wrapStyle(body.wrapStyle);
+  if (Object.keys(fields).length === 0) throw new HttpError(400, 'Nothing to update');
+
+  fields.updated_at = db.nowIso();
+  const updated = await db.updateGift(env.DB, group.id, existing.id, fields);
+  return json({ gift: sentGiftView(updated) });
+}
+
+async function resendMyGift(env, group, p) {
+  if (group.status !== 'drawn') throw new HttpError(409, 'Gifts open once names are drawn');
+  const existing = await db.getGiftBySanta(env.DB, group.id, p.id);
+  if (!existing) throw new HttpError(404, 'You have not wrapped a gift yet');
+
+  const giftToken = randomToken();
+  const hash = await sha256Hex(giftToken);
+  const updated = await db.setGiftEmailTokenHash(env.DB, group.id, existing.id, hash, db.nowIso());
+  const giftee = await db.getParticipantById(env.DB, group.id, existing.giftee_id);
+  const delivery = await deliverGiftEmail(env, { group, giftee, gift: updated, giftToken });
+  return json({
+    gift: sentGiftView(delivery.gift),
+    giftToken,
+    emailSent: delivery.emailSent,
+    emailStatus: delivery.emailStatus,
+  });
+}
+
+async function resolveGiftAccess(request, env, group, { allowPreview = false } = {}) {
+  const token = bearer(request);
+  if (!token || !isToken(token)) throw new HttpError(401, 'Gift link required');
+  const hash = await sha256Hex(token);
+  const url = new URL(request.url);
+  const wantsPreview = allowPreview && url.searchParams.get('preview') === '1';
+
+  if (wantsPreview) {
+    const p = await db.getParticipantByTokenHash(env.DB, group.id, hash);
+    const ok = p && (timingSafeEqual(hash, p.token_hash) || timingSafeEqual(hash, p.email_token_hash || ''));
+    if (!ok) throw new HttpError(403, 'This personal link is not valid for this group');
+    if (group.status !== 'drawn') throw new HttpError(409, 'Names have not been drawn yet');
+    const gift = await db.getGiftBySanta(env.DB, group.id, p.id);
+    if (!gift) throw new HttpError(404, 'You have not wrapped a gift yet');
+    const giftee = await db.getParticipantById(env.DB, group.id, gift.giftee_id);
+    return {
+      gift,
+      recipientName: giftee ? giftee.name : 'your giftee',
+      preview: true,
+      viewerRole: 'santa',
+    };
+  }
+
+  // 1. Direct gift link token (sent by email or shared manually)
+  const byToken = await db.getGiftByTokenHash(env.DB, group.id, hash);
+  const giftTokenOk =
+    byToken &&
+    (timingSafeEqual(hash, byToken.token_hash) || timingSafeEqual(hash, byToken.email_token_hash || ''));
+  if (giftTokenOk) {
+    if (group.status !== 'drawn') throw new HttpError(404, 'This gift is no longer available');
+    const giftee = await db.getParticipantById(env.DB, group.id, byToken.giftee_id);
+    return {
+      gift: byToken,
+      recipientName: giftee ? giftee.name : 'Friend',
+      preview: false,
+      viewerRole: 'gift_link',
+    };
+  }
+
+  // 2. Giftee's personal participant token (opening from their personal page)
+  const p = await db.getParticipantByTokenHash(env.DB, group.id, hash);
+  const participantOk =
+    p && (timingSafeEqual(hash, p.token_hash) || timingSafeEqual(hash, p.email_token_hash || ''));
+  if (participantOk) {
+    if (group.status !== 'drawn') throw new HttpError(404, 'Names have not been drawn yet');
+    const gift = await db.getGiftByGiftee(env.DB, group.id, p.id);
+    if (!gift) throw new HttpError(404, 'Your Secret Santa has not sent a gift yet');
+    return {
+      gift,
+      recipientName: p.name,
+      preview: false,
+      viewerRole: 'participant',
+    };
+  }
+
+  throw new HttpError(403, 'This gift link is not valid for this group');
+}
+
+async function getGift(request, env, group) {
+  const { gift, recipientName, preview, viewerRole } = await resolveGiftAccess(request, env, group, {
+    allowPreview: true,
+  });
+  return json({
+    group: publicGroup(env, group),
+    gift: giftRevealView(gift, recipientName),
+    preview,
+    viewerRole,
+  });
+}
+
+async function openGift(request, env, group) {
+  const { gift } = await resolveGiftAccess(request, env, group, { allowPreview: false });
+  const updated = await db.markGiftOpened(env.DB, group.id, gift.id, db.nowIso());
+  return json({ openedAt: updated ? updated.opened_at : db.nowIso() });
 }
 
 // ---------- router ----------
@@ -572,9 +814,18 @@ async function routeApi(request, env, ctx) {
         if (method === 'PATCH') return patchMe(request, env, group, p);
         throw new HttpError(405, 'Method not allowed');
       }
+      case 'gift': {
+        if (method === 'GET') return getGift(request, env, group);
+        throw new HttpError(405, 'Method not allowed');
+      }
       default:
         throw new HttpError(404, 'Not found');
     }
+  }
+
+  if (seg === 'gift' && sub === 'open' && sub2 === undefined) {
+    if (method === 'POST') return openGift(request, env, group);
+    throw new HttpError(405, 'Method not allowed');
   }
 
   if (seg === 'me' && sub === 'messages' && sub2 === undefined) {
@@ -582,6 +833,19 @@ async function routeApi(request, env, ctx) {
     if (method === 'GET') return listMyMessages(env, group, p);
     if (method === 'POST') return postMyMessage(request, env, group, p);
     throw new HttpError(405, 'Method not allowed');
+  }
+
+  if (seg === 'me' && sub === 'gift') {
+    if (sub2 === undefined) {
+      if (method !== 'POST' && method !== 'PATCH') throw new HttpError(405, 'Method not allowed');
+      const p = await requireParticipant(request, env, group);
+      return method === 'POST' ? createMyGift(request, env, group, p) : patchMyGift(request, env, group, p);
+    }
+    if (sub2 === 'resend' && rest.length === 3) {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      const p = await requireParticipant(request, env, group);
+      return resendMyGift(env, group, p);
+    }
   }
 
   throw new HttpError(404, 'Not found');

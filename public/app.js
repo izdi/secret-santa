@@ -17,7 +17,17 @@ const NOTE_MAX = 500;
 const NOTE_THREAD_MAX = 50;
 const NAME_MAX = 40;
 const GROUP_NAME_MAX = 80;
+const GIFT_TITLE_MAX = 80;
+const GIFT_MESSAGE_MAX = 2000;
+const GIFT_URL_MAX = 1000;
 const REPO_URL = ''; // optional: public repository link shown in the footer
+
+const WRAP_OPTIONS = [
+  { id: 'crimson', label: 'Crimson & Gold' },
+  { id: 'emerald', label: 'Pine & Gold' },
+  { id: 'midnight', label: 'Midnight Star' },
+  { id: 'gold', label: 'Golden Frost' },
+];
 
 // The app may live under a path prefix (the Worker rewrites <base href> to it).
 // Every internal path goes through withBase(); the router strips it again.
@@ -121,6 +131,12 @@ const api = {
   patchMe: (id, token, body) => request('PATCH', `/api/groups/${enc(id)}/me`, { token, body }),
   getMessages: (id, token) => request('GET', `/api/groups/${enc(id)}/me/messages`, { token }),
   sendMessage: (id, token, thread, body) => request('POST', `/api/groups/${enc(id)}/me/messages`, { token, body: { thread, body } }),
+  // gifts
+  sendGift: (id, token, body) => request('POST', `/api/groups/${enc(id)}/me/gift`, { token, body }),
+  patchGift: (id, token, body) => request('PATCH', `/api/groups/${enc(id)}/me/gift`, { token, body }),
+  resendGift: (id, token) => request('POST', `/api/groups/${enc(id)}/me/gift/resend`, { token }),
+  getGift: (id, token, { preview = false } = {}) => request('GET', `/api/groups/${enc(id)}/gift${preview ? '?preview=1' : ''}`, { token }),
+  openGift: (id, token) => request('POST', `/api/groups/${enc(id)}/gift/open`, { token }),
 };
 
 // ---------------------------------------------------------------------------
@@ -453,6 +469,7 @@ const routes = [
   { pattern: /^\/about\/?$/i, view: aboutView, keys: [] },
   { pattern: new RegExp(`^/g/${ID_RE}/?$`, 'i'), view: joinView, keys: ['id'] },
   { pattern: new RegExp(`^/g/${ID_RE}/p/${TOKEN_RE}/?$`), view: participantView, keys: ['id', 'token'] },
+  { pattern: new RegExp(`^/g/${ID_RE}/gift/${TOKEN_RE}/?$`), view: giftView, keys: ['id', 'token'] },
   { pattern: new RegExp(`^/g/${ID_RE}/admin/${TOKEN_RE}/?$`), view: adminView, keys: ['id', 'token'] },
 ];
 
@@ -478,6 +495,7 @@ function setTitle(part) {
 async function render() {
   const seq = ++renderSeq;
   runCleanups();
+  document.body.classList.remove('is-gift-page');
   const path = appPath(location.pathname);
   let match = null;
   for (const route of routes) {
@@ -899,7 +917,7 @@ async function participantView({ id, token }) {
     }
     throw err;
   }
-  const { group, me, giftee } = data;
+  const { group, me, giftee, sentGift, receivedGift } = data;
   setTitle(`${me.name} · ${group.name}`);
   rememberGroup({ groupId: group.id, name: group.name, role: 'participant', token, participantName: me.name });
 
@@ -909,25 +927,41 @@ async function participantView({ id, token }) {
     groupMeta(group),
     group.exclusionCount > 0 ? h('p', { class: 'small text-muted mt-2 mb-0' }, icon('people-fill', 'me-1'), `The organizer set ${group.exclusionCount} exclusion pair${group.exclusionCount === 1 ? '' : 's'} (people who must not draw each other).`) : null);
 
-  // Notes name the giftee, so they only appear once the envelope has been opened
-  // (otherwise the reveal would be spoiled by the "To <name>" heading).
+  // Gift sending & anonymous notes name the giftee, so they only appear once the
+  // assignment envelope has been opened (never spoiling who you drew).
+  const giftState = { sentGift: sentGift || null, lastGiftToken: null, emailStatus: null };
+  let giftSection = null;
   let notes = null;
-  const showNotes = () => {
-    if (notes || group.status !== 'drawn' || !giftee) return;
-    notes = notesSection(group, token, giftee);
-    left.append(notes);
+  const showAfterReveal = () => {
+    if (group.status !== 'drawn' || !giftee) return;
+    if (!giftSection) {
+      giftSection = sendGiftSection(group, token, giftee, giftState);
+      left.append(giftSection);
+    }
+    if (!notes) {
+      notes = notesSection(group, token, giftee);
+      left.append(notes);
+    }
   };
-  const hideNotes = () => {
-    if (!notes) return;
-    notes.remove();
-    notes = null;
-    runNotesCleanups();
+  const hideAfterReveal = () => {
+    if (giftSection) {
+      giftSection.remove();
+      giftSection = null;
+    }
+    if (notes) {
+      notes.remove();
+      notes = null;
+      runNotesCleanups();
+    }
   };
   const key = openedKey(group.id, me.id, group.drawnAt);
-  const left = h('div', { class: 'col-lg-7' }, revealCard(group, giftee, { onOpen: showNotes, onClose: hideNotes, key, me }));
+  const incoming = group.status === 'drawn' && receivedGift ? receivedGiftCard(group, token, receivedGift) : null;
+  const left = h('div', { class: 'col-lg-7' },
+    incoming,
+    revealCard(group, giftee, { onOpen: showAfterReveal, onClose: hideAfterReveal, key, me }));
   const right = h('div', { class: 'col-lg-5' }, wishlistEditor(group, me, token), personalLinkCard(group, token));
 
-  if (group.status === 'drawn' && giftee && wasOpened(key)) showNotes();
+  if (group.status === 'drawn' && giftee && wasOpened(key)) showAfterReveal();
 
   return h('div', null, header, h('div', { class: 'row g-3' }, left, right));
 }
@@ -1018,7 +1052,7 @@ function wishlistEditor(group, me, token) {
     label: 'My email',
     required: true,
     value: me.email || '',
-    hint: group.status === 'drawn' ? 'Names are already drawn, so no more emails are coming for this round.' : (me.email ? "We'll email you your envelope link when names are drawn. Only you can see this." : 'Add your email so we can send you your envelope link when names are drawn.'),
+    hint: group.status === 'drawn' ? "We'll email you here when your Secret Santa sends your gift." : (me.email ? "We'll email you your envelope link when names are drawn. Only you can see this." : 'Add your email so we can send you your envelope link when names are drawn.'),
   }) : null;
   const save = h('button', { type: 'submit', class: 'btn btn-success w-100' }, icon('save', 'me-1'), email ? 'Save' : 'Save wishlist');
   const form = h('form', { novalidate: true }, wish.el, email ? email.el : null, save);
@@ -1054,6 +1088,540 @@ function personalLinkCard(group, token) {
     save,
     linkText(url, 'Your personal link'),
     h('div', { class: 'mt-2' }, h('a', { class: 'btn btn-link px-0', href: withBase(`/g/${enc(group.id)}`) }, icon('people', 'me-1'), 'See who else is in the group')));
+}
+
+// ---- Gifts (Send & Receive on Participant Page) -----------------------------
+
+function wrapLabel(styleId) {
+  const found = WRAP_OPTIONS.find((w) => w.id === styleId);
+  return found ? found.label : 'Crimson & Gold';
+}
+
+function miniGiftSwatch(styleId) {
+  return h('span', { class: `gift-mini-box gift-mini-box--${styleId || 'crimson'}`, 'aria-hidden': 'true' },
+    h('span', { class: 'gift-mini-box__ribbon-v' }),
+    h('span', { class: 'gift-mini-box__ribbon-h' }),
+    h('span', { class: 'gift-mini-box__bow' }));
+}
+
+function receivedGiftCard(group, token, receivedGift) {
+  const giftPath = `/g/${enc(group.id)}/gift/${enc(token)}`;
+  const opened = Boolean(receivedGift.openedAt);
+  return door('gold gift-incoming-card',
+    h('div', { class: 'd-flex align-items-center justify-content-between flex-wrap gap-2 mb-2' },
+      pill(opened ? 'Gift unwrapped' : 'Gift for you', 'gold'),
+      h('span', { class: 'small text-muted', text: opened ? `Opened ${formatDateTime(receivedGift.openedAt)}` : 'Waiting for you!' })),
+    h('div', { class: 'd-flex align-items-center gap-3 mb-3' },
+      miniGiftSwatch(receivedGift.wrapStyle),
+      h('div', { class: 'min-w-0' },
+        h('h3', { class: 'calendar-door__title mt-0 mb-1', text: opened ? 'Your Secret Santa gift' : 'Your Secret Santa sent you a gift!' }),
+        h('p', { class: 'mb-0 small', text: opened
+          ? 'Open it again anytime to re-read the card or replay the 3D unwrapping.'
+          : 'A wrapped 3D gift box is waiting for you. Untie the ribbon to see what is inside!' }))),
+    h('a', { class: 'btn btn-primary btn-lg w-100', href: withBase(giftPath) },
+      icon('gift-fill', 'me-2'),
+      opened ? 'Open your gift again' : 'Unwrap your gift in 3D'));
+}
+
+function wrapStylePicker(selectedValue, nameAttr = 'wrapStyle') {
+  let current = WRAP_OPTIONS.some((o) => o.id === selectedValue) ? selectedValue : 'crimson';
+  const groupEl = h('div', { class: 'wrap-picker', role: 'radiogroup', 'aria-label': 'Wrapping paper style' });
+  const inputs = [];
+  for (const opt of WRAP_OPTIONS) {
+    const id = `${nameAttr}_${opt.id}`;
+    const radio = h('input', {
+      type: 'radio',
+      class: 'wrap-option__input',
+      name: nameAttr,
+      id,
+      value: opt.id,
+      checked: opt.id === current || null,
+    });
+    radio.addEventListener('change', () => {
+      if (radio.checked) current = opt.id;
+    });
+    inputs.push(radio);
+    groupEl.append(
+      h('label', { class: 'wrap-option', for: id },
+        radio,
+        h('span', { class: 'wrap-option__card' },
+          miniGiftSwatch(opt.id),
+          h('span', { class: 'wrap-option__label', text: opt.label }))));
+  }
+  return {
+    el: h('div', { class: 'mb-3' },
+      h('div', { class: 'form-label fw-bold mb-2', text: 'Wrapping paper' }),
+      groupEl),
+    value: () => current,
+  };
+}
+
+function sendGiftSection(group, token, giftee, state) {
+  const host = panel();
+  let editing = false;
+
+  function emailHintForSend() {
+    if (!emailOn(group)) return `Wrap a festive 3D gift box for ${giftee.name} and get a private link to share.`;
+    if (giftee.hasEmail) return `Wrap a festive 3D gift box for ${giftee.name}. We'll send them an email with a link to unwrap it on the web.`;
+    return `${giftee.name} hasn't added an email address yet. You can still wrap a gift now and share the unwrap link directly.`;
+  }
+
+  function renderForm({ isEdit }) {
+    const existing = state.sentGift;
+    const picker = wrapStylePicker(existing ? existing.wrapStyle : 'crimson', isEdit ? 'editWrap' : 'newWrap');
+    const titleInput = h('input', {
+      type: 'text',
+      class: 'form-control',
+      id: isEdit ? 'editGiftTitle' : 'giftTitle',
+      maxlength: GIFT_TITLE_MAX,
+      placeholder: `A holiday surprise for ${giftee.name}!`,
+    });
+    titleInput.value = existing && existing.title ? existing.title : '';
+
+    const msg = textareaWithCounter({
+      id: isEdit ? 'editGiftMsg' : 'giftMsg',
+      label: 'Card message / gift note',
+      value: existing ? existing.message : '',
+      max: GIFT_MESSAGE_MAX,
+      rows: 4,
+      placeholder: `Write a festive card for ${giftee.name}, or include a voucher code / clue…`,
+      required: true,
+    });
+
+    const urlInput = h('input', {
+      type: 'url',
+      class: 'form-control',
+      id: isEdit ? 'editGiftUrl' : 'giftUrl',
+      maxlength: GIFT_URL_MAX,
+      inputmode: 'url',
+      autocapitalize: 'off',
+      spellcheck: 'false',
+      placeholder: 'https://… (optional e-gift link, playlist, photo album)',
+    });
+    urlInput.value = existing && existing.giftUrl ? existing.giftUrl : '';
+
+    const submit = h('button', { type: 'submit', class: 'btn btn-primary btn-lg w-100' },
+      icon('gift-fill', 'me-2'),
+      isEdit ? 'Save gift changes' : `Wrap & send gift to ${giftee.name}`);
+
+    const cancelBtn = isEdit ? h('button', { type: 'button', class: 'btn btn-outline-secondary w-100 mt-2' }, 'Cancel') : null;
+    if (cancelBtn) cancelBtn.addEventListener('click', () => { editing = false; draw(); });
+
+    const form = h('form', { novalidate: true },
+      picker.el,
+      h('div', { class: 'mb-3' },
+        h('label', { class: 'form-label fw-bold', for: titleInput.id, text: 'Gift tag headline (optional)' }),
+        titleInput),
+      msg.el,
+      h('div', { class: 'mb-3' },
+        h('label', { class: 'form-label fw-bold', for: urlInput.id, text: 'Gift link (optional)' }),
+        urlInput,
+        h('div', { class: 'form-text', text: 'Must start with https:// or http://' })),
+      submit,
+      cancelBtn);
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const message = msg.textarea.value.trim();
+      if (!message) {
+        msg.textarea.focus();
+        toast('Please write a short gift message or note for the card.', 'error');
+        return;
+      }
+      const payload = {
+        wrapStyle: picker.value(),
+        title: titleInput.value.trim() || null,
+        message,
+        giftUrl: urlInput.value.trim() || null,
+      };
+      setBusy(submit, true, isEdit ? 'Saving…' : 'Wrapping & sending…');
+      try {
+        if (isEdit) {
+          const res = await api.patchGift(group.id, token, payload);
+          state.sentGift = res.gift;
+          editing = false;
+          toast('Gift updated! Existing links stay valid.');
+        } else {
+          const res = await api.sendGift(group.id, token, payload);
+          state.sentGift = res.gift;
+          state.lastGiftToken = res.giftToken || null;
+          state.emailStatus = res.emailStatus || null;
+          if (res.emailSent) toast(`Gift wrapped & emailed to ${giftee.name}!`);
+          else toast('Gift wrapped! Share the unwrap link below.');
+        }
+        draw();
+      } catch (err) {
+        toast(err.message, 'error');
+        setBusy(submit, false);
+      }
+    });
+
+    return door('',
+      pill(isEdit ? 'Edit gift' : 'Send a gift', 'red'),
+      h('h3', { class: 'calendar-door__title', text: isEdit ? `Edit gift for ${giftee.name}` : `Wrap a gift for ${giftee.name}` }),
+      h('p', { class: 'small text-muted', text: isEdit ? 'Updates appear right away — any link already sent keeps working.' : emailHintForSend() }),
+      form);
+  }
+
+  function renderSentCard() {
+    const g = state.sentGift;
+    const previewPath = `/g/${enc(group.id)}/gift/${enc(token)}?preview=1`;
+
+    // Status message for email delivery
+    let emailNotice = null;
+    if (state.emailStatus === 'failed') {
+      emailNotice = h('p', { class: 'warning-box small mb-3' },
+        icon('exclamation-triangle-fill', 'me-1'),
+        `Your gift is wrapped, but we couldn't deliver the email to ${giftee.name} right now. Share the unwrap link below or try resending.`);
+    } else if (g.emailedAt) {
+      emailNotice = h('p', { class: 'small text-success fw-bold mb-2' },
+        icon('envelope-check-fill', 'me-1'),
+        `Email sent to ${giftee.name} (${formatDateTime(g.emailedAt)}).`);
+    } else if (emailOn(group) && !giftee.hasEmail) {
+      emailNotice = h('p', { class: 'small text-muted mb-2' },
+        icon('envelope-slash', 'me-1'),
+        `${giftee.name} hasn't added an email address yet. Share the unwrap link with them directly, or resend once they add one.`);
+    } else if (emailOn(group) && giftee.hasEmail) {
+      emailNotice = h('p', { class: 'small text-muted mb-2' },
+        icon('envelope', 'me-1'),
+        `Email not sent yet — press "Send email" below to email ${giftee.name}.`);
+    } else {
+      emailNotice = h('p', { class: 'small text-muted mb-2' },
+        icon('link-45deg', 'me-1'),
+        `Share the private unwrap link with ${giftee.name} so they can open their 3D gift.`);
+    }
+
+    // Shareable link box (shown right after sending or resending, when we hold the fresh plaintext token)
+    let linkBlock = null;
+    if (state.lastGiftToken) {
+      const giftUrl = absoluteUrl(`/g/${enc(group.id)}/gift/${enc(state.lastGiftToken)}`);
+      const shareBtn = h('button', { type: 'button', class: 'btn btn-outline-success w-100 mb-2' },
+        icon(navigator.share ? 'share' : 'clipboard', 'me-1'),
+        'Share / copy unwrap link');
+      shareBtn.addEventListener('click', () => shareLink(giftUrl, {
+        title: `A Secret Santa gift for ${giftee.name}`,
+        text: `Your Secret Santa wrapped a gift for you! Unwrap it here:`,
+        copiedMessage: 'Gift unwrap link copied!',
+      }));
+      linkBlock = h('div', { class: 'mb-3' },
+        h('p', { class: 'hint-line mb-1', text: `Private unwrap link for ${giftee.name}:` }),
+        shareBtn,
+        linkText(giftUrl, 'Gift unwrap link'));
+    }
+
+    const editBtn = h('button', { type: 'button', class: 'btn btn-outline-success' }, icon('pencil', 'me-1'), 'Edit gift');
+    editBtn.addEventListener('click', () => { editing = true; draw(); });
+
+    const resendLabel = emailOn(group) && giftee.hasEmail
+      ? (g.emailedAt ? 'Resend email & link' : `Email gift to ${giftee.name}`)
+      : 'Get fresh unwrap link';
+    const resendBtn = h('button', { type: 'button', class: 'btn btn-outline-secondary' },
+      icon(emailOn(group) && giftee.hasEmail ? 'envelope-paper' : 'link-45deg', 'me-1'),
+      resendLabel);
+    resendBtn.addEventListener('click', async () => {
+      if (g.emailedAt && emailOn(group) && giftee.hasEmail) {
+        const ok = await inlineConfirm(resendBtn, {
+          question: `Send another gift email to ${giftee.name}?`,
+          detail: 'Their previous unwrap link will still work too.',
+          confirmText: 'Yes, resend',
+        });
+        if (!ok) return;
+      }
+      setBusy(resendBtn, true, 'Sending…');
+      try {
+        const res = await api.resendGift(group.id, token);
+        state.sentGift = res.gift;
+        state.lastGiftToken = res.giftToken || null;
+        state.emailStatus = res.emailStatus || null;
+        if (res.emailSent) toast(`Gift email sent to ${giftee.name}!`);
+        else toast('Fresh unwrap link ready below.');
+        draw();
+      } catch (err) {
+        toast(err.message, 'error');
+        setBusy(resendBtn, false);
+      }
+    });
+
+    return door('solved',
+      h('div', { class: 'd-flex align-items-center justify-content-between flex-wrap gap-2 mb-2' },
+        pill('Gift sent', 'gold'),
+        pill(g.openedAt ? `Unwrapped ${formatDateTime(g.openedAt)}` : 'Waiting to be unwrapped', g.openedAt ? '' : 'grey')),
+      h('div', { class: 'd-flex align-items-center gap-3 mb-2' },
+        miniGiftSwatch(g.wrapStyle),
+        h('div', { class: 'min-w-0' },
+          h('h3', { class: 'calendar-door__title mt-0 mb-0', text: g.title || `Wrapped gift for ${giftee.name}` }),
+          h('p', { class: 'small text-muted mb-0', text: `${wrapLabel(g.wrapStyle)} · Wrapped ${formatDateTime(g.createdAt)}` }))),
+      emailNotice,
+      h('div', { class: 'gift-summary-box mb-3' },
+        h('pre', { class: 'wishlist-text border-0 p-0 bg-transparent', text: g.message }),
+        g.giftUrl ? h('p', { class: 'small mt-2 mb-0 text-truncate' },
+          icon('box-arrow-up-right', 'me-1'),
+          h('a', { href: g.giftUrl, target: '_blank', rel: 'noopener noreferrer', text: g.giftUrl })) : null),
+      linkBlock,
+      h('div', { class: 'd-flex flex-wrap gap-2' },
+        h('a', { class: 'btn btn-gold flex-grow-1', href: withBase(previewPath) }, icon('stars', 'me-1'), 'Preview 3D unwrapping'),
+        editBtn,
+        resendBtn));
+  }
+
+  function draw() {
+    clear(host);
+    host.append(
+      h('h2', null, icon('gift', 'me-2'), 'Send a gift'),
+      state.sentGift && !editing ? renderSentCard() : renderForm({ isEdit: Boolean(state.sentGift && editing) }),
+    );
+  }
+
+  draw();
+  return host;
+}
+
+// ---------------------------------------------------------------------------
+// View: 3D Festive Gift Opening Page  /g/:id/gift/:token
+// ---------------------------------------------------------------------------
+async function giftView({ id, token }) {
+  const params = new URLSearchParams(location.search);
+  const preview = params.get('preview') === '1';
+
+  let data;
+  try {
+    data = await api.getGift(id, token, { preview });
+  } catch (err) {
+    if (err.status === 401 || err.status === 403) {
+      return errorPanel('This gift link is not valid', 'The link may be incomplete or no longer valid. Check the email or message you received.');
+    }
+    if (err.status === 404) {
+      return errorPanel('No gift found here yet', err.message || 'This gift does not exist or has been removed.');
+    }
+    throw err;
+  }
+
+  const { group, gift, viewerRole } = data;
+  const isPreview = Boolean(data.preview);
+  setTitle(`A gift for ${gift.recipientName} · ${group.name}`);
+  document.body.classList.add('is-gift-page');
+
+  let controller = null;
+  let muted = false;
+  let openedSent = false;
+  let openedAt = gift.openedAt || null;
+
+  // Top floating holiday bar (sits gracefully beneath the Christmas garland)
+  const backHref = (viewerRole === 'participant' || isPreview)
+    ? withBase(`/g/${enc(group.id)}/p/${enc(token)}`)
+    : withBase('/');
+  const backLabel = (viewerRole === 'participant' || isPreview) ? 'Back to my page' : 'Secret Santa';
+  const backIcon = (viewerRole === 'participant' || isPreview) ? 'arrow-left' : 'gift-fill';
+
+  const soundIcon = icon('volume-up-fill');
+  const soundBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-sm gift-topbar__btn',
+    'aria-pressed': 'false',
+    title: 'Toggle festive sound effects',
+  }, soundIcon, h('span', { class: 'd-none d-sm-inline ms-1', text: 'Sound' }));
+
+  const topReplayBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-sm gift-topbar__btn d-none',
+    title: 'Replay 3D unwrapping',
+  }, icon('arrow-counterclockwise'), h('span', { class: 'd-none d-sm-inline ms-1', text: 'Replay' }));
+
+  const topbar = h('div', { class: 'gift-topbar' },
+    h('a', { class: 'btn btn-sm gift-topbar__btn gift-topbar__brand', href: backHref }, icon(backIcon, 'me-1'), backLabel),
+    h('div', { class: 'gift-topbar__meta' },
+      h('span', { class: 'gift-topbar__group', text: group.name }),
+      isPreview ? pill('Preview', 'gold') : null),
+    h('div', { class: 'd-flex align-items-center gap-2' }, topReplayBtn, soundBtn));
+
+  // Hero header above the 3D box
+  const subtitleEl = h('p', { class: 'gift-hero__sub', text: 'Drag to spin the box · Tap the bow to untie the ribbon' });
+  const hero = h('div', { class: 'gift-hero' },
+    h('div', { class: 'gift-hero__eyebrow' },
+      icon('stars', 'me-1'),
+      isPreview ? `Preview for ${gift.recipientName}` : 'A gift from your Secret Santa'),
+    h('h1', { class: 'gift-hero__title', text: `For ${gift.recipientName}!` }),
+    subtitleEl);
+
+  // Center 3D WebGL stage
+  const canvasHost = h('div', { class: 'gift-stage-canvas-host' },
+    h('div', { class: 'gift-stage-loading' },
+      h('div', { class: 'spinner-border text-light', 'aria-hidden': 'true' }),
+      h('div', { class: 'mt-2 small', text: 'Preparing your 3D gift…' })));
+
+  const dragHint = h('div', { class: 'gift-stage-hint', 'aria-hidden': 'true' },
+    icon('arrows-move', 'me-1'),
+    'Drag to spin · Tap to unwrap');
+
+  const stageWrap = h('div', { class: `gift-stage-wrap gift-stage-wrap--${gift.wrapStyle || 'crimson'}` },
+    canvasHost,
+    dragHint);
+
+  // Step progress indicators
+  const step1 = h('span', { class: 'gift-step gift-step--active' }, icon('1-circle-fill', 'me-1'), 'Untie ribbon');
+  const step2 = h('span', { class: 'gift-step' }, icon('2-circle-fill', 'me-1'), 'Open lid');
+  const step3 = h('span', { class: 'gift-step' }, icon('3-circle-fill', 'me-1'), 'Your gift');
+  const stepsBar = h('div', { class: 'gift-steps', 'aria-hidden': 'true' }, step1, step2, step3);
+
+  // Primary tactile unboxing CTA button
+  const actionBtn = h('button', { type: 'button', class: 'btn btn-gift-action' },
+    icon('gift-fill', 'me-2'),
+    'Pull the ribbon');
+
+  const skipBtn = (!isPreview && openedAt)
+    ? h('button', { type: 'button', class: 'btn btn-link gift-skip-btn' }, 'Already unwrapped · Skip to card')
+    : null;
+
+  const controls = h('div', { class: 'gift-controls' }, stepsBar, actionBtn, skipBtn);
+
+  // Festive revealed greeting card (appears gracefully once the 3D box bursts open!)
+  let safeHost = '';
+  if (gift.giftUrl) {
+    try { safeHost = new URL(gift.giftUrl).hostname; } catch { safeHost = ''; }
+  }
+
+  const cardReplayBtn = h('button', { type: 'button', class: 'btn btn-outline-success' },
+    icon('arrow-counterclockwise', 'me-1'),
+    'Replay 3D unwrapping');
+
+  const openedMeta = h('p', {
+    class: 'small text-muted mb-0 mt-3 text-center',
+    text: openedAt ? `Unwrapped ${formatDateTime(openedAt)}` : '',
+  });
+
+  const revealCardEl = h('section', { class: 'gift-reveal-wrap d-none', 'aria-live': 'polite' },
+    h('div', { class: 'gift-reveal-card' },
+      h('div', { class: 'gift-wax-seal', 'aria-hidden': 'true' }, icon('gift-fill')),
+      h('div', { class: 'text-center mb-3' },
+        pill('From your Secret Santa', 'gold'),
+        h('h2', { class: 'gift-reveal-card__title', text: gift.title || `Happy Holidays, ${gift.recipientName}!` })),
+      h('div', { class: 'gift-card-message-wrap' },
+        h('div', { class: 'gift-card-message', text: gift.message })),
+      gift.giftUrl ? h('div', { class: 'gift-card-link-box mt-3 text-center' },
+        h('a', {
+          class: 'btn btn-success btn-lg w-100',
+          href: gift.giftUrl,
+          target: '_blank',
+          rel: 'noopener noreferrer',
+        }, icon('box-arrow-up-right', 'me-2'), 'Open your gift link'),
+        safeHost ? h('p', { class: 'small text-muted mt-1 mb-0', text: `Opens ${safeHost} in a new tab` }) : null) : null,
+      h('div', { class: 'd-flex flex-wrap justify-content-center gap-2 mt-4' },
+        cardReplayBtn,
+        viewerRole === 'participant'
+          ? h('a', { class: 'btn btn-primary', href: backHref }, icon('chat-heart', 'me-1'), 'Thank your Secret Santa')
+          : (isPreview
+            ? h('a', { class: 'btn btn-primary', href: backHref }, icon('arrow-left', 'me-1'), 'Back to my page')
+            : h('a', { class: 'btn btn-outline-secondary', href: withBase('/') }, icon('house', 'me-1'), 'Secret Santa home'))),
+      openedMeta));
+
+  const root = h('div', { class: 'gift-experience' }, topbar, hero, stageWrap, controls, revealCardEl);
+
+  // Sync UI state with 3D choreography stages
+  function syncStage(stage) {
+    step1.className = 'gift-step' + (stage === 'wrapped' || stage === 'untying' ? ' gift-step--active' : ' gift-step--done');
+    step2.className = 'gift-step' + (stage === 'untied' || stage === 'opening' ? ' gift-step--active' : (stage === 'opened' ? ' gift-step--done' : ''));
+    step3.className = 'gift-step' + (stage === 'opened' ? ' gift-step--active gift-step--done' : '');
+
+    topReplayBtn.classList.toggle('d-none', stage === 'wrapped');
+    if (skipBtn) skipBtn.classList.toggle('d-none', stage !== 'wrapped');
+    dragHint.classList.toggle('is-faded', stage === 'opening' || stage === 'opened');
+
+    if (stage === 'wrapped') {
+      subtitleEl.textContent = 'Drag to spin the box · Tap the bow to untie the ribbon';
+      controls.classList.remove('d-none');
+      actionBtn.disabled = false;
+      actionBtn.className = 'btn btn-gift-action';
+      actionBtn.replaceChildren(icon('gift-fill', 'me-2'), 'Pull the ribbon');
+      revealCardEl.classList.add('d-none');
+      revealCardEl.classList.remove('is-visible');
+      stageWrap.classList.remove('is-opened');
+    } else if (stage === 'untying') {
+      subtitleEl.textContent = 'Untying the satin bow…';
+      actionBtn.disabled = true;
+      actionBtn.className = 'btn btn-gift-action';
+      actionBtn.replaceChildren(h('span', { class: 'spinner-border spinner-border-sm me-2', 'aria-hidden': 'true' }), 'Untying ribbon…');
+    } else if (stage === 'untied') {
+      subtitleEl.textContent = 'Warm light is glowing inside! Tap the box to open it';
+      actionBtn.disabled = false;
+      actionBtn.className = 'btn btn-gift-action btn-gift-action--gold';
+      actionBtn.replaceChildren(icon('stars', 'me-2'), 'Open the gift box!');
+    } else if (stage === 'opening') {
+      subtitleEl.textContent = 'Unwrapping your surprise…';
+      actionBtn.disabled = true;
+      actionBtn.className = 'btn btn-gift-action btn-gift-action--gold';
+      actionBtn.replaceChildren(h('span', { class: 'spinner-border spinner-border-sm me-2', 'aria-hidden': 'true' }), 'Unwrapping…');
+    } else if (stage === 'opened') {
+      subtitleEl.textContent = `Happy Holidays, ${gift.recipientName}!`;
+      controls.classList.add('d-none');
+      stageWrap.classList.add('is-opened');
+      revealCardEl.classList.remove('d-none');
+      requestAnimationFrame(() => revealCardEl.classList.add('is-visible'));
+
+      // Record first unwrap on server (skipped in Santa preview mode)
+      if (!isPreview && !openedSent) {
+        openedSent = true;
+        api.openGift(group.id, token).then((res) => {
+          if (res && res.openedAt) {
+            openedAt = res.openedAt;
+            openedMeta.textContent = `Unwrapped ${formatDateTime(openedAt)}`;
+          }
+        }).catch(() => { /* non-blocking */ });
+      }
+    }
+  }
+
+  actionBtn.addEventListener('click', () => { if (controller) controller.advance(); });
+  if (skipBtn) {
+    skipBtn.addEventListener('click', () => { if (controller) controller.skipToOpened(); });
+  }
+  const doReplay = () => {
+    if (!controller) return;
+    controller.replay();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+  topReplayBtn.addEventListener('click', doReplay);
+  cardReplayBtn.addEventListener('click', doReplay);
+
+  soundBtn.addEventListener('click', () => {
+    muted = !muted;
+    if (controller) controller.setMuted(muted);
+    soundBtn.setAttribute('aria-pressed', String(muted));
+    soundIcon.className = `bi bi-${muted ? 'volume-mute-fill' : 'volume-up-fill'}`;
+  });
+
+  // Lazily load the 3D engine after the container enters the DOM
+  let cancelled = false;
+  onCleanup(() => {
+    cancelled = true;
+    if (controller) controller.destroy();
+    controller = null;
+    document.body.classList.remove('is-gift-page');
+  });
+
+  const engineUrl = new URL('gift3d.js', document.baseURI).href;
+  import(engineUrl).then(async (mod) => {
+    if (cancelled) return;
+    // Wait one frame so canvasHost has final layout dimensions
+    await new Promise((r) => requestAnimationFrame(r));
+    if (cancelled) return;
+    controller = await mod.mountGift3D(canvasHost, {
+      wrapStyle: gift.wrapStyle,
+      recipientName: gift.recipientName,
+      groupName: group.name,
+      onStageChange: syncStage,
+    });
+    if (cancelled) {
+      controller.destroy();
+      controller = null;
+      return;
+    }
+    controller.setMuted(muted);
+  }).catch((err) => {
+    console.error('Failed to load 3D gift engine:', err);
+    if (!cancelled) syncStage('opened');
+  });
+
+  return root;
 }
 
 // ---- Anonymous notes --------------------------------------------------------
@@ -1535,7 +2103,7 @@ function dangerZoneCard(ctx) {
   resetBtn.addEventListener('click', async () => {
     const ok = await inlineConfirm(resetBtn, {
       question: 'Really reset the draw?',
-      detail: 'All assignments and anonymous notes are deleted and joining reopens. Participants keep their personal links and wishlists.',
+      detail: 'All assignments, gifts and anonymous notes are deleted and joining reopens. Participants keep their personal links and wishlists.',
       confirmText: 'Yes, reset',
       danger: true,
     });

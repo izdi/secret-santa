@@ -7,9 +7,11 @@ import {
   nameKey,
   optionalEmail,
   optionalFutureDate,
+  optionalHttpUrl,
   requiredEmail,
   singleLine,
   todayUtc,
+  wrapStyle,
 } from '../src/validate.js';
 
 test('cleanText strips zero-width and bidi format characters and normalizes NFC', () => {
@@ -96,4 +98,26 @@ test('requiredEmail rejects missing values and keeps optionalEmail rules', () =>
     assert.throws(() => requiredEmail(v, 'Email', 'Please add your email'), (e) => e.status === 400 && /Please add your email/.test(e.message));
   }
   assert.throws(() => requiredEmail('not-an-email'), /does not look like an email/);
+});
+
+test('wrapStyle defaults to crimson and rejects unknown themes', () => {
+  assert.equal(wrapStyle(undefined), 'crimson');
+  assert.equal(wrapStyle(null), 'crimson');
+  assert.equal(wrapStyle(''), 'crimson');
+  assert.equal(wrapStyle('  EMERALD '), 'emerald');
+  assert.equal(wrapStyle('midnight'), 'midnight');
+  assert.equal(wrapStyle('gold'), 'gold');
+  assert.throws(() => wrapStyle('rainbow'), (e) => e instanceof ValidationError && e.status === 400);
+  assert.throws(() => wrapStyle(123), ValidationError);
+});
+
+test('optionalHttpUrl allows only http(s) URLs and rejects unsafe schemes', () => {
+  assert.equal(optionalHttpUrl(undefined), null);
+  assert.equal(optionalHttpUrl(''), null);
+  assert.equal(optionalHttpUrl('   '), null);
+  assert.equal(optionalHttpUrl('  https://example.com/gift?id=1  '), 'https://example.com/gift?id=1');
+  assert.equal(optionalHttpUrl('http://example.org/voucher'), 'http://example.org/voucher');
+  for (const bad of ['javascript:alert(1)', 'data:text/html,hi', 'ftp://example.com/file', 'not a url', 'example.com/no-scheme']) {
+    assert.throws(() => optionalHttpUrl(bad), (e) => e instanceof ValidationError && e.status === 400, bad);
+  }
 });

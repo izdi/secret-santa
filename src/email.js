@@ -79,6 +79,10 @@ export function organizerLink(base, groupId, adminToken) {
   return `${base}/g/${encodeURIComponent(groupId)}/admin/${encodeURIComponent(adminToken)}`;
 }
 
+export function giftLink(base, groupId, giftToken) {
+  return `${base}/g/${encodeURIComponent(groupId)}/gift/${encodeURIComponent(giftToken)}`;
+}
+
 // ---------- layout ----------
 
 function footerText(groupName) {
@@ -201,6 +205,27 @@ export function autoDrawCancelledEmail({ group, reason }) {
       `The automatic draw for "${group.name}" did not work because of the exclusions${reason ? `: ${reason}` : '.'}`,
       'The automatic draw has been switched off. Open your organizer page, adjust the exclusions (or invite more people) and press "Draw names" yourself.',
     ],
+    groupName: group.name,
+  });
+}
+
+/** To a giftee when their Secret Santa sends them a wrapped gift. Never reveals who Santa is. */
+export function giftEmail({ base, group, giftee, giftToken, title }) {
+  const url = giftLink(base, group.id, giftToken);
+  const paragraphs = [
+    `Hi ${giftee.name}! Your Secret Santa in "${group.name}" just wrapped a special gift for you.`,
+  ];
+  if (title) {
+    paragraphs.push(`Gift tag: "${title}"`);
+  }
+  paragraphs.push(
+    'Open the link below to untie the ribbon and unwrap your gift box:',
+    { link: url, label: 'Unwrap my gift' },
+  );
+  return render({
+    subject: `Your Secret Santa sent you a gift: ${group.name}`,
+    title: 'You have a gift!',
+    paragraphs,
     groupName: group.name,
   });
 }
