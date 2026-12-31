@@ -1274,6 +1274,66 @@ body.is-gift-page .site-main {
   word-break: break-all;
 }
 
+/* ---------- PDF / Image Gift File Upload & Reveal ---------- */
+.gift-file-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+.gift-file-drop {
+  position: relative;
+  border: 2px dashed var(--ss-border);
+  border-radius: 12px;
+  background: #f9fcff;
+  padding: .75rem 1rem;
+  transition: border-color .16s ease, background .16s ease;
+}
+.gift-file-drop.is-dragover {
+  border-color: var(--ss-green);
+  background: #eef9f1;
+}
+
+.gift-file-preview-wrap {
+  border-radius: 14px;
+  overflow: hidden;
+  border: 2px solid var(--ss-gold);
+  background: #fff;
+}
+.gift-file-preview {
+  display: block;
+  width: 100%;
+  max-height: 360px;
+  object-fit: contain;
+  background: #faf6ed;
+}
+.gift-pdf-card {
+  background: #fff;
+  border: 2px solid var(--ss-border);
+  border-radius: 14px;
+  padding: 1rem;
+  box-shadow: 0 4px 12px rgba(10, 20, 40, .08);
+}
+.gift-pdf-card__icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  flex-shrink: 0;
+  background: #fff1f2;
+  border: 2px solid #e7a4aa;
+  color: var(--ss-red);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.55rem;
+}
+.gift-pdf-card__icon--img {
+  background: #eefaf2;
+  border-color: #9ad1ae;
+  color: var(--ss-green);
+}
+
 /* ---------- Standalone "Under the Tree" Full-Screen Dark-Floor iPad Showcase ---------- */
 body.is-tree-display {
   background-color: #07090f;

@@ -26,6 +26,8 @@ const TREE_TITLE_MAX = 80;
 const TREE_SUBTITLE_MAX = 160;
 const TREE_SENDER_MAX = 40;
 const MAX_TREE_GIFTS = 8;
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
+const ALLOWED_FILE_ACCEPT = 'application/pdf,image/png,image/jpeg,image/webp,.pdf,.png,.jpg,.jpeg,.webp';
 const REPO_URL = ''; // optional: public repository link shown in the footer
 
 const WRAP_OPTIONS = [
@@ -89,16 +91,16 @@ class ApiError extends Error {
   }
 }
 
-async function request(method, path, { body, token } = {}) {
+async function request(method, path, { body, formData, token } = {}) {
   const headers = { Accept: 'application/json' };
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (body !== undefined && !formData) headers['Content-Type'] = 'application/json';
   if (token) headers.Authorization = `Bearer ${token}`;
   let res;
   try {
     res = await fetch(withBase(path), {
       method,
       headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+      body: formData || (body !== undefined ? JSON.stringify(body) : undefined),
       cache: 'no-store',
     });
   } catch {
@@ -119,6 +121,17 @@ async function request(method, path, { body, token } = {}) {
 
 const enc = encodeURIComponent;
 
+function buildMultipart(payload, filesMap) {
+  const fd = new FormData();
+  fd.append('payload', JSON.stringify(payload));
+  if (filesMap) {
+    for (const [key, file] of filesMap.entries()) {
+      if (file) fd.append(key, file, file.name || 'gift');
+    }
+  }
+  return fd;
+}
+
 const api = {
   getConfig: () => request('GET', '/api/config'),
   createGroup: (body) => request('POST', '/api/groups', { body }),
@@ -138,15 +151,31 @@ const api = {
   getMessages: (id, token) => request('GET', `/api/groups/${enc(id)}/me/messages`, { token }),
   sendMessage: (id, token, thread, body) => request('POST', `/api/groups/${enc(id)}/me/messages`, { token, body: { thread, body } }),
   // gifts
-  sendGift: (id, token, body) => request('POST', `/api/groups/${enc(id)}/me/gift`, { token, body }),
-  patchGift: (id, token, body) => request('PATCH', `/api/groups/${enc(id)}/me/gift`, { token, body }),
+  sendGift: (id, token, payload, file = null) => (
+    file
+      ? request('POST', `/api/groups/${enc(id)}/me/gift`, { token, formData: buildMultipart(payload, new Map([['file', file]])) })
+      : request('POST', `/api/groups/${enc(id)}/me/gift`, { token, body: payload })
+  ),
+  patchGift: (id, token, payload, file = null) => (
+    file
+      ? request('PATCH', `/api/groups/${enc(id)}/me/gift`, { token, formData: buildMultipart(payload, new Map([['file', file]])) })
+      : request('PATCH', `/api/groups/${enc(id)}/me/gift`, { token, body: payload })
+  ),
   resendGift: (id, token) => request('POST', `/api/groups/${enc(id)}/me/gift/resend`, { token }),
   getGift: (id, token, { preview = false } = {}) => request('GET', `/api/groups/${enc(id)}/gift${preview ? '?preview=1' : ''}`, { token }),
   openGift: (id, token) => request('POST', `/api/groups/${enc(id)}/gift/open`, { token }),
   // standalone gift trees ("Under the Tree")
-  createTree: (body) => request('POST', '/api/trees', { body }),
+  createTree: (payload, filesMap = null) => (
+    filesMap && filesMap.size > 0
+      ? request('POST', '/api/trees', { formData: buildMultipart(payload, filesMap) })
+      : request('POST', '/api/trees', { body: payload })
+  ),
   getTree: (id, token) => request('GET', `/api/trees/${enc(id)}`, { token }),
-  putTree: (id, token, body) => request('PUT', `/api/trees/${enc(id)}`, { token, body }),
+  putTree: (id, token, payload, filesMap = null) => (
+    filesMap && filesMap.size > 0
+      ? request('PUT', `/api/trees/${enc(id)}`, { token, formData: buildMultipart(payload, filesMap) })
+      : request('PUT', `/api/trees/${enc(id)}`, { token, body: payload })
+  ),
   openTreeGift: (id, token, gid) => request('POST', `/api/trees/${enc(id)}/gifts/${enc(gid)}/open`, { token }),
   resetTree: (id, token) => request('POST', `/api/trees/${enc(id)}/reset`, { token }),
   deleteTree: (id, token) => request('DELETE', `/api/trees/${enc(id)}`, { token }),
@@ -157,14 +186,16 @@ const api = {
 // render when the server can send mail; when the request fails we assume it cannot.
 // Group payloads also carry `emailEnabled`; when present it wins over the cache.
 // ---------------------------------------------------------------------------
-const config = { emailEnabled: false };
+const config = { emailEnabled: false, filesEnabled: false };
 
 async function loadConfig() {
   try {
     const data = await api.getConfig();
     config.emailEnabled = Boolean(data && data.emailEnabled === true);
+    config.filesEnabled = Boolean(data && data.filesEnabled === true);
   } catch {
     config.emailEnabled = false;
+    config.filesEnabled = false;
   }
 }
 
@@ -287,6 +318,155 @@ function qrCodeSlot(text, opts = {}) {
     })
     .catch(() => { /* hide cleanly if unavailable */ });
   return slot;
+}
+
+function formatFileSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/**
+ * Reusable PDF / image file picker with drag-and-drop, size validation,
+ * existing-file display, replace, and remove controls.
+ */
+function filePickerField({ id, existingFile = null, label = 'Attach PDF or image (optional)' }) {
+  if (!config.filesEnabled) {
+    return {
+      el: null,
+      getState: () => ({ file: null, removeFile: false, hasFile: Boolean(existingFile) }),
+    };
+  }
+  let selectedFile = null;
+  let removed = false;
+
+  const input = h('input', {
+    type: 'file',
+    id,
+    class: 'gift-file-input',
+    accept: ALLOWED_FILE_ACCEPT,
+  });
+  const body = h('div', { class: 'gift-file-drop__body' });
+  const drop = h('div', { class: 'gift-file-drop' }, input, body);
+
+  function acceptFile(f) {
+    if (!f) return;
+    if (f.size > MAX_FILE_BYTES) {
+      toast('File is too large (max 10 MB).', 'error');
+      input.value = '';
+      return;
+    }
+    selectedFile = f;
+    removed = false;
+    draw();
+  }
+
+  input.addEventListener('change', () => {
+    if (input.files && input.files[0]) acceptFile(input.files[0]);
+  });
+
+  drop.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    drop.classList.add('is-dragover');
+  });
+  drop.addEventListener('dragleave', () => drop.classList.remove('is-dragover'));
+  drop.addEventListener('drop', (e) => {
+    e.preventDefault();
+    drop.classList.remove('is-dragover');
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+      acceptFile(e.dataTransfer.files[0]);
+    }
+  });
+
+  function draw() {
+    clear(body);
+    const active = selectedFile
+      ? { name: selectedFile.name, type: selectedFile.type, size: selectedFile.size, isNew: true }
+      : (!removed && existingFile ? { ...existingFile, isNew: false } : null);
+
+    if (!active) {
+      const pickBtn = h('button', { type: 'button', class: 'btn btn-outline-success btn-sm' },
+        icon('file-earmark-arrow-up', 'me-1'), 'Choose PDF / image');
+      pickBtn.addEventListener('click', () => input.click());
+      body.append(
+        h('div', { class: 'd-flex align-items-center justify-content-between flex-wrap gap-2' },
+          h('div', { class: 'small text-muted' },
+            icon('file-earmark-pdf', 'me-1 text-danger'),
+            'PDF, PNG, JPG or WebP · up to 10 MB (drop file here or pick)'),
+          pickBtn));
+      return;
+    }
+
+    const isPdf = active.type === 'application/pdf' || /\.pdf$/i.test(active.name || '');
+    const replaceBtn = h('button', { type: 'button', class: 'btn btn-sm btn-outline-secondary' }, 'Replace');
+    replaceBtn.addEventListener('click', () => input.click());
+    const removeBtn = h('button', { type: 'button', class: 'btn btn-sm btn-outline-danger' }, icon('x-lg'));
+    removeBtn.setAttribute('aria-label', 'Remove attached file');
+    removeBtn.addEventListener('click', () => {
+      selectedFile = null;
+      removed = true;
+      input.value = '';
+      draw();
+    });
+
+    body.append(
+      h('div', { class: 'd-flex align-items-center justify-content-between flex-wrap gap-2' },
+        h('div', { class: 'd-flex align-items-center gap-2 min-w-0' },
+          icon(isPdf ? 'file-earmark-pdf-fill' : 'file-earmark-image-fill', isPdf ? 'fs-4 text-danger' : 'fs-4 text-success'),
+          h('div', { class: 'min-w-0' },
+            h('div', { class: 'fw-bold text-truncate', text: active.name }),
+            h('div', { class: 'small text-muted', text: `${formatFileSize(active.size)}${active.isNew ? ' · ready to upload' : ' · attached'}` }))),
+        h('div', { class: 'd-flex align-items-center gap-2' }, replaceBtn, removeBtn)));
+  }
+
+  draw();
+  return {
+    el: h('div', { class: 'mb-3' },
+      h('label', { class: 'form-label fw-bold', for: id, text: label }),
+      drop),
+    getState: () => ({
+      file: selectedFile,
+      removeFile: removed && Boolean(existingFile) && !selectedFile,
+      hasFile: Boolean(selectedFile || (existingFile && !removed)),
+    }),
+  };
+}
+
+/** Festive attachment card (PDF open/download + inline image preview + scannable QR code). */
+function giftFileRevealBlock({ file, fileUrl, showQr = true }) {
+  if (!file || !fileUrl) return null;
+  const isPdf = file.type === 'application/pdf';
+  const isImage = typeof file.type === 'string' && file.type.startsWith('image/');
+  const downloadUrl = `${fileUrl}${fileUrl.includes('?') ? '&' : '?'}download=1`;
+
+  return h('div', { class: 'gift-file-reveal mt-3' },
+    isImage ? h('div', { class: 'gift-file-preview-wrap mb-3 text-center' },
+      h('img', { class: 'gift-file-preview', src: fileUrl, alt: file.name || 'Gift image' })) : null,
+    h('div', { class: 'gift-pdf-card' },
+      h('div', { class: 'd-flex align-items-center gap-3 mb-3' },
+        h('div', { class: `gift-pdf-card__icon${isPdf ? '' : ' gift-pdf-card__icon--img'}` },
+          icon(isPdf ? 'file-earmark-pdf-fill' : 'file-earmark-image-fill')),
+        h('div', { class: 'min-w-0 text-start' },
+          h('div', { class: 'fw-bold text-truncate', text: file.name || (isPdf ? 'Gift PDF' : 'Gift image') }),
+          h('div', { class: 'small text-muted', text: `${isPdf ? 'PDF document' : 'Image'} · ${formatFileSize(file.size)}` }))),
+      h('div', { class: 'd-flex flex-wrap gap-2' },
+        h('a', {
+          class: 'btn btn-primary flex-grow-1',
+          href: fileUrl,
+          target: '_blank',
+          rel: 'noopener noreferrer',
+        }, icon(isPdf ? 'file-earmark-pdf' : 'eye', 'me-2'), isPdf ? 'Open PDF' : 'Open image'),
+        h('a', {
+          class: 'btn btn-outline-success',
+          href: downloadUrl,
+          download: file.name || '',
+        }, icon('download', 'me-1'), 'Download'))),
+    showQr ? h('div', { class: 'mt-3 text-center' },
+      qrCodeSlot(fileUrl, {
+        caption: isPdf ? 'Scan with your phone to get this PDF' : 'Scan with your phone to open image',
+        size: 184,
+      })) : null);
 }
 
 // ---------------------------------------------------------------------------
@@ -1252,12 +1432,18 @@ function sendGiftSection(group, token, giftee, state) {
 
     const msg = textareaWithCounter({
       id: isEdit ? 'editGiftMsg' : 'giftMsg',
-      label: 'Card message / gift note',
+      label: config.filesEnabled ? 'Card message / gift note (optional if PDF attached)' : 'Card message / gift note',
       value: existing ? existing.message : '',
       max: GIFT_MESSAGE_MAX,
       rows: 4,
       placeholder: `Write a festive card for ${giftee.name}, or include a voucher code / clue…`,
-      required: true,
+      required: !config.filesEnabled,
+    });
+
+    const filePicker = filePickerField({
+      id: isEdit ? 'editGiftFile' : 'giftFile',
+      existingFile: existing ? existing.file : null,
+      label: 'Attach PDF voucher or image (optional)',
     });
 
     const urlInput = h('input', {
@@ -1285,6 +1471,7 @@ function sendGiftSection(group, token, giftee, state) {
         h('label', { class: 'form-label fw-bold', for: titleInput.id, text: 'Gift tag headline (optional)' }),
         titleInput),
       msg.el,
+      filePicker.el,
       h('div', { class: 'mb-3' },
         h('label', { class: 'form-label fw-bold', for: urlInput.id, text: 'Gift link (optional)' }),
         urlInput,
@@ -1295,9 +1482,10 @@ function sendGiftSection(group, token, giftee, state) {
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       const message = msg.textarea.value.trim();
-      if (!message) {
+      const fState = filePicker.getState();
+      if (!message && !fState.hasFile) {
         msg.textarea.focus();
-        toast('Please write a short gift message or note for the card.', 'error');
+        toast('Please write a gift message or attach a PDF / image.', 'error');
         return;
       }
       const payload = {
@@ -1305,16 +1493,17 @@ function sendGiftSection(group, token, giftee, state) {
         title: titleInput.value.trim() || null,
         message,
         giftUrl: urlInput.value.trim() || null,
+        removeFile: fState.removeFile || undefined,
       };
-      setBusy(submit, true, isEdit ? 'Saving…' : 'Wrapping & sending…');
+      setBusy(submit, true, isEdit ? 'Saving…' : (fState.file ? 'Uploading & wrapping…' : 'Wrapping & sending…'));
       try {
         if (isEdit) {
-          const res = await api.patchGift(group.id, token, payload);
+          const res = await api.patchGift(group.id, token, payload, fState.file);
           state.sentGift = res.gift;
           editing = false;
           toast('Gift updated! Existing links stay valid.');
         } else {
-          const res = await api.sendGift(group.id, token, payload);
+          const res = await api.sendGift(group.id, token, payload, fState.file);
           state.sentGift = res.gift;
           state.lastGiftToken = res.giftToken || null;
           state.emailStatus = res.emailStatus || null;
@@ -1425,7 +1614,10 @@ function sendGiftSection(group, token, giftee, state) {
           h('p', { class: 'small text-muted mb-0', text: `${wrapLabel(g.wrapStyle)} · Wrapped ${formatDateTime(g.createdAt)}` }))),
       emailNotice,
       h('div', { class: 'gift-summary-box mb-3' },
-        h('pre', { class: 'wishlist-text border-0 p-0 bg-transparent', text: g.message }),
+        g.message ? h('pre', { class: 'wishlist-text border-0 p-0 bg-transparent', text: g.message }) : null,
+        g.file ? h('p', { class: 'small mt-2 mb-0 fw-bold text-danger' },
+          icon(g.file.type === 'application/pdf' ? 'file-earmark-pdf-fill' : 'file-earmark-image-fill', 'me-1'),
+          `${g.file.name} (${formatFileSize(g.file.size)})`) : null,
         g.giftUrl ? h('p', { class: 'small mt-2 mb-0 text-truncate' },
           icon('box-arrow-up-right', 'me-1'),
           h('a', { href: g.giftUrl, target: '_blank', rel: 'noopener noreferrer', text: g.giftUrl })) : null),
@@ -1561,14 +1753,19 @@ async function giftView({ id, token }) {
     text: openedAt ? `Unwrapped ${formatDateTime(openedAt)}` : '',
   });
 
+  const giftFileUrl = gift.file
+    ? absoluteUrl(`/api/groups/${enc(group.id)}/gift/file?t=${enc(token)}${isPreview ? '&preview=1' : ''}`)
+    : null;
+
   const revealCardEl = h('section', { class: 'gift-reveal-wrap d-none', 'aria-live': 'polite' },
     h('div', { class: 'gift-reveal-card' },
       h('div', { class: 'gift-wax-seal', 'aria-hidden': 'true' }, icon('gift-fill')),
       h('div', { class: 'text-center mb-3' },
         pill('From your Secret Santa', 'gold'),
         h('h2', { class: 'gift-reveal-card__title', text: gift.title || `Happy Holidays, ${gift.recipientName}!` })),
-      h('div', { class: 'gift-card-message-wrap' },
-        h('div', { class: 'gift-card-message', text: gift.message })),
+      gift.message ? h('div', { class: 'gift-card-message-wrap' },
+        h('div', { class: 'gift-card-message', text: gift.message })) : null,
+      giftFileRevealBlock({ file: gift.file, fileUrl: giftFileUrl, showQr: true }),
       gift.giftUrl ? h('div', { class: 'gift-card-link-box mt-3 text-center' },
         h('a', {
           class: 'btn btn-success btn-lg w-100',
@@ -1577,7 +1774,7 @@ async function giftView({ id, token }) {
           rel: 'noopener noreferrer',
         }, icon('box-arrow-up-right', 'me-2'), 'Open your gift link'),
         safeHost ? h('p', { class: 'small text-muted mt-1 mb-2', text: `Opens ${safeHost} in a new tab` }) : null,
-        qrCodeSlot(gift.giftUrl, { caption: 'Or scan with your phone', size: 156, compact: true })) : null,
+        !gift.file ? qrCodeSlot(gift.giftUrl, { caption: 'Or scan with your phone', size: 156, compact: true }) : null) : null,
       h('div', { class: 'd-flex flex-wrap justify-content-center gap-2 mt-4' },
         cardReplayBtn,
         viewerRole === 'participant'
@@ -1842,12 +2039,18 @@ function treeEditorForm({ initialTree = null, initialGifts = null, submitLabel, 
 
     const msg = textareaWithCounter({
       id: `tgMsg_${rowKey}`,
-      label: 'Card message / gift note',
+      label: config.filesEnabled ? 'Card message / gift note (optional if PDF attached)' : 'Card message / gift note',
       value: initial.message || '',
       max: GIFT_MESSAGE_MAX,
       rows: 3,
       placeholder: 'Write your holiday message, riddle, or gift details…',
-      required: true,
+      required: !config.filesEnabled,
+    });
+
+    const filePicker = filePickerField({
+      id: `tgFile_${rowKey}`,
+      existingFile: initial.file || null,
+      label: 'Attach PDF voucher or image (optional · QR code auto-generated)',
     });
 
     const codeInput = h('input', {
@@ -1892,6 +2095,7 @@ function treeEditorForm({ initialTree = null, initialGifts = null, submitLabel, 
         h('label', { class: 'form-label fw-bold', for: headInput.id, text: 'Greeting card headline (optional)' }),
         headInput),
       msg.el,
+      filePicker.el,
       h('div', { class: 'row g-3' },
         h('div', { class: 'col-sm-6' },
           h('label', { class: 'form-label fw-bold', for: codeInput.id, text: 'Gift code / PIN (optional)' }),
@@ -1907,16 +2111,21 @@ function treeEditorForm({ initialTree = null, initialGifts = null, submitLabel, 
       rmBtn,
       recipientInput,
       msgInput: msg.textarea,
-      getValue: () => ({
-        id: initial.id || undefined,
-        recipientName: recipientInput.value.trim(),
-        senderName: senderInput.value.trim() || null,
-        wrapStyle: picker.value(),
-        title: headInput.value.trim() || null,
-        message: msg.textarea.value.trim(),
-        giftCode: codeInput.value.trim() || null,
-        giftUrl: urlInput.value.trim() || null,
-      }),
+      getFileState: () => filePicker.getState(),
+      getValue: () => {
+        const fs = filePicker.getState();
+        return {
+          id: initial.id || undefined,
+          recipientName: recipientInput.value.trim(),
+          senderName: senderInput.value.trim() || null,
+          wrapStyle: picker.value(),
+          title: headInput.value.trim() || null,
+          message: msg.textarea.value.trim(),
+          giftCode: codeInput.value.trim() || null,
+          giftUrl: urlInput.value.trim() || null,
+          removeFile: fs.removeFile || undefined,
+        };
+      },
     };
 
     rmBtn.addEventListener('click', () => {
@@ -1976,23 +2185,26 @@ function treeEditorForm({ initialTree = null, initialGifts = null, submitLabel, 
     const title = titleInput.value.trim();
     if (!title) { titleInput.focus(); toast('Please enter a title for the showcase.', 'error'); return; }
     const gifts = [];
+    const filesMap = new Map();
     for (let i = 0; i < rows.length; i++) {
       const v = rows[i].getValue();
+      const fs = rows[i].getFileState();
       if (!v.recipientName) {
         rows[i].recipientInput.focus();
         toast(`Please enter who Gift #${i + 1} is for.`, 'error');
         return;
       }
-      if (!v.message) {
+      if (!v.message && !fs.hasFile) {
         rows[i].msgInput.focus();
-        toast(`Please write a short message for Gift #${i + 1}.`, 'error');
+        toast(`Please write a message or attach a PDF / image for Gift #${i + 1}.`, 'error');
         return;
       }
+      if (fs.file) filesMap.set(`file_${i}`, fs.file);
       gifts.push(v);
     }
-    setBusy(submitBtn, true, 'Saving…');
+    setBusy(submitBtn, true, filesMap.size > 0 ? 'Uploading & saving…' : 'Saving…');
     try {
-      await onSubmit({ title, subtitle: subtitleInput.value.trim() || null, gifts });
+      await onSubmit({ title, subtitle: subtitleInput.value.trim() || null, gifts }, filesMap);
     } catch (err) {
       toast(err.message, 'error');
     } finally {
@@ -2010,8 +2222,8 @@ function treeCreateView() {
 
   const form = treeEditorForm({
     submitLabel: 'Create 3D gift showcase',
-    onSubmit: async (payload) => {
-      const data = await api.createTree(payload);
+    onSubmit: async (payload, filesMap) => {
+      const data = await api.createTree(payload, filesMap);
       rememberTree({
         treeId: data.tree.id,
         title: data.tree.title,
@@ -2078,8 +2290,8 @@ async function treeEditView({ id, token }) {
       initialTree: state.tree,
       initialGifts: state.gifts,
       submitLabel: 'Save changes',
-      onSubmit: async (payload) => {
-        const res = await api.putTree(state.tree.id, token, payload);
+      onSubmit: async (payload, filesMap) => {
+        const res = await api.putTree(state.tree.id, token, payload, filesMap);
         state.tree = res.tree;
         state.gifts = res.gifts || [];
         rememberTree({ treeId: state.tree.id, title: state.tree.title, editToken: token, giftCount: state.gifts.length });
@@ -2382,11 +2594,16 @@ async function treeDisplayView({ id, token }) {
           copyCodeBtn));
     }
 
+    const treeFileUrl = gift.file
+      ? absoluteUrl(`/api/trees/${enc(tree.id)}/gifts/${enc(gift.id)}/file?t=${enc(token)}`)
+      : null;
+    const fileBlock = giftFileRevealBlock({ file: gift.file, fileUrl: treeFileUrl, showQr: true });
+
     // QR code: ideal on iPad so the recipient scans the link (or voucher code) straight to their phone!
     let qrSection = null;
     if (gift.giftUrl) {
       qrSection = h('div', { class: 'gift-card-link-box mt-3 text-center' },
-        qrCodeSlot(gift.giftUrl, { caption: 'Scan with your phone to open', size: 184 }),
+        !gift.file ? qrCodeSlot(gift.giftUrl, { caption: 'Scan with your phone to open', size: 184 }) : null,
         h('a', {
           class: 'btn btn-success btn-lg w-100 mt-2',
           href: gift.giftUrl,
@@ -2394,7 +2611,7 @@ async function treeDisplayView({ id, token }) {
           rel: 'noopener noreferrer',
         }, icon('box-arrow-up-right', 'me-2'), 'Open gift link'),
         safeHost ? h('p', { class: 'small text-muted mt-1 mb-0', text: safeHost }) : null);
-    } else if (gift.giftCode) {
+    } else if (gift.giftCode && !gift.file) {
       qrSection = h('div', { class: 'mt-3 text-center' },
         qrCodeSlot(gift.giftCode, { caption: 'Scan gift code with your phone', size: 164, compact: true }));
     }
@@ -2414,8 +2631,9 @@ async function treeDisplayView({ id, token }) {
         h('div', { class: 'text-center mb-3' },
           pill(fromLabel, 'gold'),
           h('h2', { class: 'gift-reveal-card__title', text: gift.title || `Happy Holidays, ${gift.recipientName}!` })),
-        h('div', { class: 'gift-card-message-wrap' },
-          h('div', { class: 'gift-card-message', text: gift.message })),
+        gift.message ? h('div', { class: 'gift-card-message-wrap' },
+          h('div', { class: 'gift-card-message', text: gift.message })) : null,
+        fileBlock,
         codeBlock,
         qrSection,
         h('div', { class: 'd-flex flex-wrap justify-content-center gap-2 mt-4' },

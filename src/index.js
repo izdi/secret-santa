@@ -7,9 +7,11 @@ import { randomId, randomToken, sha256Hex, timingSafeEqual } from './crypto.js';
 import { draw } from './draw.js';
 import * as mail from './email.js';
 import {
+  FILE_EXTENSIONS,
   LIMITS,
   ValidationError,
   checkExclusionLoad,
+  contentDisposition,
   exclusionPairs,
   isGroupId,
   isParticipantId,
@@ -26,6 +28,7 @@ import {
   singleLine,
   todayUtc,
   treeGiftsPayload,
+  validateUploadedFile,
   wrapStyle,
 } from './validate.js';
 
@@ -105,6 +108,15 @@ function messageView(m) {
   return { id: m.id, fromRole: m.from_role, body: m.body, createdAt: m.created_at };
 }
 
+function fileMetaView(g) {
+  if (!g || !g.file_key) return null;
+  return {
+    name: g.file_name || 'gift',
+    type: g.file_type || 'application/octet-stream',
+    size: Number(g.file_size || 0),
+  };
+}
+
 function sentGiftView(g) {
   return {
     id: g.id,
@@ -112,6 +124,7 @@ function sentGiftView(g) {
     message: g.message,
     giftUrl: g.gift_url ?? null,
     wrapStyle: g.wrap_style || 'crimson',
+    file: fileMetaView(g),
     createdAt: g.created_at,
     updatedAt: g.updated_at,
     emailedAt: g.emailed_at ?? null,
@@ -137,6 +150,7 @@ function giftRevealView(g, recipientName) {
     message: g.message,
     giftUrl: g.gift_url ?? null,
     wrapStyle: g.wrap_style || 'crimson',
+    file: fileMetaView(g),
     createdAt: g.created_at,
     updatedAt: g.updated_at,
     openedAt: g.opened_at ?? null,
@@ -164,6 +178,7 @@ function treeGiftView(g) {
     giftCode: g.gift_code ?? null,
     giftUrl: g.gift_url ?? null,
     wrapStyle: g.wrap_style || 'crimson',
+    file: fileMetaView(g),
     createdAt: g.created_at,
     updatedAt: g.updated_at,
     openedAt: g.opened_at ?? null,
@@ -176,6 +191,94 @@ function bearer(request) {
   const h = request.headers.get('authorization') || '';
   const m = /^Bearer\s+(\S+)$/i.exec(h.trim());
   return m ? m[1] : null;
+}
+
+/** For browser-navigable / QR-scannable file downloads, also accept ?t=<token>. */
+function bearerOrQuery(request) {
+  const b = bearer(request);
+  if (b) return b;
+  const t = new URL(request.url).searchParams.get('t');
+  return t ? t.trim() : null;
+}
+
+function filesEnabled(env) {
+  return Boolean(env && env.FILES && typeof env.FILES.put === 'function' && typeof env.FILES.get === 'function');
+}
+
+async function deleteR2Files(env, keys) {
+  if (!filesEnabled(env) || !Array.isArray(keys)) return;
+  const uniq = [...new Set(keys.filter(Boolean))];
+  if (!uniq.length) return;
+  await Promise.allSettled(uniq.map((k) => env.FILES.delete(k)));
+}
+
+async function uploadGiftFile(env, keyPrefix, file, label = 'Gift file') {
+  if (!filesEnabled(env)) {
+    throw new HttpError(503, 'File uploads are not enabled on this server');
+  }
+  const { bytes, mimeType, fileName, size } = await validateUploadedFile(file, label);
+  const ext = FILE_EXTENSIONS[mimeType] || '';
+  const key = `${keyPrefix}/${randomId(16, PARTICIPANT_ID_ALPHABET)}${ext}`;
+  await env.FILES.put(key, bytes, { httpMetadata: { contentType: mimeType } });
+  return { fileKey: key, fileName, fileType: mimeType, fileSize: size };
+}
+
+/**
+ * Accepts either standard application/json or multipart/form-data containing a
+ * JSON `payload` string plus binary File fields (`file`, `file_0`, ..., `file_7`).
+ */
+async function readPayloadAndFiles(request) {
+  const ct = (request.headers.get('content-type') || '').toLowerCase();
+  if (!ct.includes('multipart/form-data')) {
+    return { body: await readJsonBody(request), files: new Map() };
+  }
+  let form;
+  try {
+    form = await request.formData();
+  } catch {
+    throw new ValidationError('Invalid multipart upload');
+  }
+  const rawPayload = form.get('payload');
+  let body = {};
+  if (typeof rawPayload === 'string' && rawPayload.trim() !== '') {
+    if (new TextEncoder().encode(rawPayload).length > LIMITS.bodyBytes) {
+      throw new ValidationError('Request payload too large', 413);
+    }
+    try {
+      body = JSON.parse(rawPayload);
+    } catch {
+      throw new ValidationError('Invalid JSON payload');
+    }
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+      throw new ValidationError('Payload must be a JSON object');
+    }
+  }
+  const files = new Map();
+  for (const [k, v] of form.entries()) {
+    if (k === 'payload') continue;
+    if (v && typeof v === 'object' && typeof v.arrayBuffer === 'function' && Number(v.size) > 0) {
+      files.set(k, v);
+    }
+  }
+  return { body, files };
+}
+
+async function serveStoredFile(request, env, record) {
+  if (!record || !record.file_key) throw new HttpError(404, 'No file attached to this gift');
+  if (!filesEnabled(env)) throw new HttpError(503, 'File storage is unavailable');
+  const obj = await env.FILES.get(record.file_key);
+  if (!obj) throw new HttpError(404, 'Attached file could not be found');
+  const download = new URL(request.url).searchParams.get('download') === '1';
+  const mime = record.file_type || obj.httpMetadata?.contentType || 'application/octet-stream';
+  const headers = new Headers({
+    'Content-Type': mime,
+    'Content-Disposition': contentDisposition(record.file_name || 'gift', { download }),
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'Cache-Control': 'private, no-store',
+  });
+  if (record.file_size) headers.set('Content-Length', String(record.file_size));
+  return new Response(obj.body, { status: 200, headers });
 }
 
 async function requireAdmin(request, group) {
@@ -221,7 +324,7 @@ async function enforceRateLimit(limiter, key) {
 // ---------- handlers ----------
 
 function getConfig(env) {
-  return json({ emailEnabled: mail.emailEnabled(env) });
+  return json({ emailEnabled: mail.emailEnabled(env), filesEnabled: filesEnabled(env) });
 }
 
 async function createGroup(request, env, ctx) {
@@ -375,7 +478,9 @@ async function removeParticipant(env, group, pid) {
   if (!isParticipantId(pid)) throw new HttpError(404, 'Participant not found');
   const p = await db.getParticipantById(env.DB, group.id, pid);
   if (!p) throw new HttpError(404, 'Participant not found');
+  const fileKeys = await db.listParticipantGiftFileKeys(env.DB, group.id, pid);
   await db.deleteParticipant(env.DB, group.id, pid);
+  await deleteR2Files(env, fileKeys);
   return noContent();
 }
 
@@ -461,12 +566,16 @@ async function drawNames(env, group, ctx) {
 }
 
 async function resetDraw(env, group) {
+  const fileKeys = await db.listGroupGiftFileKeys(env.DB, group.id);
   const updated = await db.resetDraw(env.DB, group.id);
+  await deleteR2Files(env, fileKeys);
   return json({ group: publicGroup(env, updated) });
 }
 
 async function deleteGroup(env, group) {
+  const fileKeys = await db.listGroupGiftFileKeys(env.DB, group.id);
   await db.deleteGroup(env.DB, group.id);
+  await deleteR2Files(env, fileKeys);
   return noContent();
 }
 
@@ -600,11 +709,19 @@ async function createMyGift(request, env, group, p) {
   const existing = await db.getGiftBySanta(env.DB, group.id, p.id);
   if (existing) throw new HttpError(409, 'You already wrapped a gift; edit it instead');
 
-  const body = await readJsonBody(request);
+  const { body, files } = await readPayloadAndFiles(request);
+  const uploadedFile = files.get('file') || null;
   const title = singleLine(body.title, 'Gift title', LIMITS.giftTitle);
-  const message = requiredText(body.message, 'Gift message', LIMITS.giftMessage);
+  const message = uploadedFile
+    ? (optionalText(body.message, 'Gift message', LIMITS.giftMessage) ?? '')
+    : requiredText(body.message, 'Gift message', LIMITS.giftMessage);
   const giftUrl = optionalHttpUrl(body.giftUrl, 'Gift link', LIMITS.giftUrl);
   const style = wrapStyle(body.wrapStyle);
+
+  let fileMeta = null;
+  if (uploadedFile) {
+    fileMeta = await uploadGiftFile(env, `groups/${group.id}`, uploadedFile, 'Gift file');
+  }
 
   const giftToken = randomToken();
   const tokenHash = await sha256Hex(giftToken);
@@ -622,16 +739,21 @@ async function createMyGift(request, env, group, p) {
       message,
       giftUrl,
       wrapStyle: style,
+      ...(fileMeta || {}),
       createdAt: now,
       updatedAt: now,
     });
   } catch (e) {
+    if (fileMeta) await deleteR2Files(env, [fileMeta.fileKey]);
     if (UNIQUE_RE.test(String(e?.message))) {
       throw new HttpError(409, 'You already wrapped a gift; edit it instead');
     }
     throw e;
   }
-  if (!gift) throw new HttpError(409, 'The draw was reset; gifts are closed');
+  if (!gift) {
+    if (fileMeta) await deleteR2Files(env, [fileMeta.fileKey]);
+    throw new HttpError(409, 'The draw was reset; gifts are closed');
+  }
 
   const giftee = await db.getParticipantById(env.DB, group.id, p.giftee_id);
   const delivery = await deliverGiftEmail(env, { group, giftee, gift, giftToken });
@@ -651,16 +773,51 @@ async function patchMyGift(request, env, group, p) {
   const existing = await db.getGiftBySanta(env.DB, group.id, p.id);
   if (!existing) throw new HttpError(404, 'You have not wrapped a gift yet');
 
-  const body = await readJsonBody(request);
+  const { body, files } = await readPayloadAndFiles(request);
+  const uploadedFile = files.get('file') || null;
+  const removeFile = Boolean(body.removeFile);
+  const willHaveFile = Boolean(uploadedFile || (existing.file_key && !removeFile));
+
   const fields = {};
   if ('title' in body) fields.title = singleLine(body.title, 'Gift title', LIMITS.giftTitle);
-  if ('message' in body) fields.message = requiredText(body.message, 'Gift message', LIMITS.giftMessage);
+  if ('message' in body) {
+    fields.message = willHaveFile
+      ? (optionalText(body.message, 'Gift message', LIMITS.giftMessage) ?? '')
+      : requiredText(body.message, 'Gift message', LIMITS.giftMessage);
+  } else if (!willHaveFile && !String(existing.message || '').trim()) {
+    throw new ValidationError('Add either a gift message or an attached file');
+  }
   if ('giftUrl' in body) fields.gift_url = optionalHttpUrl(body.giftUrl, 'Gift link', LIMITS.giftUrl);
   if ('wrapStyle' in body) fields.wrap_style = wrapStyle(body.wrapStyle);
+
+  let newFileMeta = null;
+  let oldKeyToDelete = null;
+  if (uploadedFile) {
+    newFileMeta = await uploadGiftFile(env, `groups/${group.id}`, uploadedFile, 'Gift file');
+    fields.file_key = newFileMeta.fileKey;
+    fields.file_name = newFileMeta.fileName;
+    fields.file_type = newFileMeta.fileType;
+    fields.file_size = newFileMeta.fileSize;
+    if (existing.file_key) oldKeyToDelete = existing.file_key;
+  } else if (removeFile && existing.file_key) {
+    fields.file_key = null;
+    fields.file_name = null;
+    fields.file_type = null;
+    fields.file_size = null;
+    oldKeyToDelete = existing.file_key;
+  }
+
   if (Object.keys(fields).length === 0) throw new HttpError(400, 'Nothing to update');
 
   fields.updated_at = db.nowIso();
-  const updated = await db.updateGift(env.DB, group.id, existing.id, fields);
+  let updated;
+  try {
+    updated = await db.updateGift(env.DB, group.id, existing.id, fields);
+  } catch (e) {
+    if (newFileMeta) await deleteR2Files(env, [newFileMeta.fileKey]);
+    throw e;
+  }
+  if (oldKeyToDelete) await deleteR2Files(env, [oldKeyToDelete]);
   return json({ gift: sentGiftView(updated) });
 }
 
@@ -682,8 +839,8 @@ async function resendMyGift(env, group, p) {
   });
 }
 
-async function resolveGiftAccess(request, env, group, { allowPreview = false } = {}) {
-  const token = bearer(request);
+async function resolveGiftAccess(request, env, group, { allowPreview = false, allowQueryToken = false } = {}) {
+  const token = allowQueryToken ? bearerOrQuery(request) : bearer(request);
   if (!token || !isToken(token)) throw new HttpError(401, 'Gift link required');
   const hash = await sha256Hex(token);
   const url = new URL(request.url);
@@ -758,6 +915,14 @@ async function openGift(request, env, group) {
   return json({ openedAt: updated ? updated.opened_at : db.nowIso() });
 }
 
+async function getGiftFile(request, env, group) {
+  const { gift } = await resolveGiftAccess(request, env, group, {
+    allowPreview: true,
+    allowQueryToken: true,
+  });
+  return serveStoredFile(request, env, gift);
+}
+
 // ---------- standalone gift trees ("Under the Tree") ----------
 
 async function loadTree(env, id) {
@@ -767,8 +932,8 @@ async function loadTree(env, id) {
   return tree;
 }
 
-async function resolveTreeRole(request, tree, { requireEdit = false } = {}) {
-  const token = bearer(request);
+async function resolveTreeRole(request, tree, { requireEdit = false, allowQueryToken = false } = {}) {
+  const token = allowQueryToken ? bearerOrQuery(request) : bearer(request);
   if (!token || !isToken(token)) throw new HttpError(401, 'Showcase link required');
   const hash = await sha256Hex(token);
   const isEdit = timingSafeEqual(hash, tree.edit_token_hash);
@@ -784,10 +949,16 @@ async function resolveTreeRole(request, tree, { requireEdit = false } = {}) {
 
 async function createTree(request, env) {
   await enforceRateLimit(env.CREATE_LIMITER, clientIp(request));
-  const body = await readJsonBody(request);
+  const { body, files } = await readPayloadAndFiles(request);
   const title = singleLine(body.title, 'Showcase title', LIMITS.treeTitle, true);
   const subtitle = singleLine(body.subtitle, 'Subtitle', LIMITS.treeSubtitle, false);
-  const items = treeGiftsPayload(body.gifts);
+
+  const fileIndices = new Set();
+  for (const key of files.keys()) {
+    const m = /^file_(\d+)$/.exec(key);
+    if (m) fileIndices.add(Number(m[1]));
+  }
+  const items = treeGiftsPayload(body.gifts, { fileIndices });
 
   const viewToken = randomToken();
   const editToken = randomToken();
@@ -797,27 +968,52 @@ async function createTree(request, env) {
   ]);
   const now = db.nowIso();
 
-  let created = null;
-  for (let i = 0; i < 5 && !created; i++) {
-    const id = randomId(10);
-    const giftRows = items.map((item) => ({
-      ...item,
-      id: randomId(16, PARTICIPANT_ID_ALPHABET),
-      createdAt: now,
-      updatedAt: now,
-      openedAt: null,
-    }));
-    try {
-      created = await db.createGiftTree(
-        env.DB,
-        { id, title, subtitle, viewTokenHash, editTokenHash, createdAt: now, updatedAt: now },
-        giftRows,
-      );
-    } catch (e) {
-      if (!UNIQUE_RE.test(String(e?.message))) throw e;
+  // Upload any attached files to R2 before inserting into D1; clean up if anything fails.
+  const uploadedKeys = [];
+  const uploadedByIndex = new Map();
+  try {
+    for (let idx = 0; idx < items.length; idx++) {
+      const f = files.get(`file_${idx}`);
+      if (!f) continue;
+      const meta = await uploadGiftFile(env, 'trees', f, `Gift #${idx + 1} file`);
+      uploadedKeys.push(meta.fileKey);
+      uploadedByIndex.set(idx, meta);
     }
+  } catch (e) {
+    await deleteR2Files(env, uploadedKeys);
+    throw e;
   }
-  if (!created) throw new HttpError(500, 'Could not allocate a showcase id, please retry');
+
+  let created = null;
+  try {
+    for (let i = 0; i < 5 && !created; i++) {
+      const id = randomId(10);
+      const giftRows = items.map((item, idx) => ({
+        ...item,
+        ...(uploadedByIndex.get(idx) || {}),
+        id: randomId(16, PARTICIPANT_ID_ALPHABET),
+        createdAt: now,
+        updatedAt: now,
+        openedAt: null,
+      }));
+      try {
+        created = await db.createGiftTree(
+          env.DB,
+          { id, title, subtitle, viewTokenHash, editTokenHash, createdAt: now, updatedAt: now },
+          giftRows,
+        );
+      } catch (e) {
+        if (!UNIQUE_RE.test(String(e?.message))) throw e;
+      }
+    }
+  } catch (e) {
+    await deleteR2Files(env, uploadedKeys);
+    throw e;
+  }
+  if (!created) {
+    await deleteR2Files(env, uploadedKeys);
+    throw new HttpError(500, 'Could not allocate a showcase id, please retry');
+  }
   return json(
     {
       tree: treeView(created.tree),
@@ -837,22 +1033,63 @@ async function getTree(request, env, tree) {
 
 async function putTree(request, env, tree) {
   await resolveTreeRole(request, tree, { requireEdit: true });
-  const body = await readJsonBody(request);
+  const { body, files } = await readPayloadAndFiles(request);
   const title = singleLine(body.title, 'Showcase title', LIMITS.treeTitle, true);
   const subtitle = singleLine(body.subtitle, 'Subtitle', LIMITS.treeSubtitle, false);
-  const items = treeGiftsPayload(body.gifts);
 
   const existing = await db.listTreeGifts(env.DB, tree.id);
   const existingMap = new Map(existing.map((g) => [g.id, g]));
+  const existingFileIds = new Set(existing.filter((g) => g.file_key).map((g) => g.id));
+  const fileIndices = new Set();
+  for (const key of files.keys()) {
+    const m = /^file_(\d+)$/.exec(key);
+    if (m) fileIndices.add(Number(m[1]));
+  }
+  const items = treeGiftsPayload(body.gifts, { fileIndices, existingFileIds });
+
+  const uploadedKeys = [];
+  const uploadedByIndex = new Map();
+  try {
+    for (let idx = 0; idx < items.length; idx++) {
+      const f = files.get(`file_${idx}`);
+      if (!f) continue;
+      const meta = await uploadGiftFile(env, `trees/${tree.id}`, f, `Gift #${idx + 1} file`);
+      uploadedKeys.push(meta.fileKey);
+      uploadedByIndex.set(idx, meta);
+    }
+  } catch (e) {
+    await deleteR2Files(env, uploadedKeys);
+    throw e;
+  }
+
   const usedIds = new Set();
+  const keptOldKeys = new Set();
   const now = db.nowIso();
 
-  const nextGifts = items.map((item) => {
+  const nextGifts = items.map((item, idx) => {
     const prev = item.id && !usedIds.has(item.id) ? existingMap.get(item.id) : null;
     const id = prev ? prev.id : randomId(16, PARTICIPANT_ID_ALPHABET);
     usedIds.add(id);
+
+    const freshFile = uploadedByIndex.get(idx);
+    let fileFields;
+    if (freshFile) {
+      fileFields = freshFile;
+    } else if (prev && prev.file_key && !item.removeFile) {
+      keptOldKeys.add(prev.file_key);
+      fileFields = {
+        fileKey: prev.file_key,
+        fileName: prev.file_name,
+        fileType: prev.file_type,
+        fileSize: prev.file_size,
+      };
+    } else {
+      fileFields = { fileKey: null, fileName: null, fileType: null, fileSize: null };
+    }
+
     return {
       ...item,
+      ...fileFields,
       id,
       createdAt: prev ? prev.created_at : now,
       updatedAt: now,
@@ -860,12 +1097,24 @@ async function putTree(request, env, tree) {
     };
   });
 
-  const updated = await db.updateGiftTree(
-    env.DB,
-    tree.id,
-    { title, subtitle, updatedAt: now },
-    nextGifts,
-  );
+  let updated;
+  try {
+    updated = await db.updateGiftTree(
+      env.DB,
+      tree.id,
+      { title, subtitle, updatedAt: now },
+      nextGifts,
+    );
+  } catch (e) {
+    await deleteR2Files(env, uploadedKeys);
+    throw e;
+  }
+
+  const removedOldKeys = existing
+    .map((g) => g.file_key)
+    .filter((k) => k && !keptOldKeys.has(k));
+  if (removedOldKeys.length) await deleteR2Files(env, removedOldKeys);
+
   return json({ tree: treeView(updated.tree), gifts: updated.gifts.map(treeGiftView) });
 }
 
@@ -878,6 +1127,14 @@ async function openTreeGift(request, env, tree, giftId) {
   return json({ id: giftId, openedAt: updated ? updated.opened_at : db.nowIso() });
 }
 
+async function getTreeGiftFile(request, env, tree, giftId) {
+  await resolveTreeRole(request, tree, { allowQueryToken: true });
+  if (!isParticipantId(giftId)) throw new HttpError(404, 'Gift not found');
+  const existing = await db.getTreeGiftById(env.DB, tree.id, giftId);
+  if (!existing) throw new HttpError(404, 'Gift not found');
+  return serveStoredFile(request, env, existing);
+}
+
 async function resetTree(request, env, tree) {
   await resolveTreeRole(request, tree, { requireEdit: true });
   const updated = await db.resetGiftTreeOpened(env.DB, tree.id, db.nowIso());
@@ -886,7 +1143,9 @@ async function resetTree(request, env, tree) {
 
 async function removeTree(request, env, tree) {
   await resolveTreeRole(request, tree, { requireEdit: true });
+  const fileKeys = await db.listTreeGiftFileKeys(env.DB, tree.id);
   await db.deleteGiftTree(env.DB, tree.id);
+  await deleteR2Files(env, fileKeys);
   return noContent();
 }
 
@@ -913,10 +1172,16 @@ async function routeTrees(request, env, parts, method) {
     throw new HttpError(405, 'Method not allowed');
   }
 
-  // POST /api/trees/:id/gifts/:gid/open
-  if (rest.length === 3 && rest[0] === 'gifts' && rest[2] === 'open') {
-    if (method === 'POST') return openTreeGift(request, env, tree, rest[1]);
-    throw new HttpError(405, 'Method not allowed');
+  // POST /api/trees/:id/gifts/:gid/open  |  GET /api/trees/:id/gifts/:gid/file
+  if (rest.length === 3 && rest[0] === 'gifts') {
+    if (rest[2] === 'open') {
+      if (method === 'POST') return openTreeGift(request, env, tree, rest[1]);
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (rest[2] === 'file') {
+      if (method === 'GET') return getTreeGiftFile(request, env, tree, rest[1]);
+      throw new HttpError(405, 'Method not allowed');
+    }
   }
 
   throw new HttpError(404, 'Not found');
@@ -1025,6 +1290,11 @@ async function routeApi(request, env, ctx) {
     throw new HttpError(405, 'Method not allowed');
   }
 
+  if (seg === 'gift' && sub === 'file' && sub2 === undefined) {
+    if (method === 'GET') return getGiftFile(request, env, group);
+    throw new HttpError(405, 'Method not allowed');
+  }
+
   if (seg === 'me' && sub === 'messages' && sub2 === undefined) {
     const p = await requireParticipant(request, env, group);
     if (method === 'GET') return listMyMessages(env, group, p);
@@ -1094,9 +1364,11 @@ async function purgeExpired(env) {
   const cutoffIso = cutoff.toISOString();
   const cutoffDate = cutoffIso.slice(0, 10);
   const removed = await db.purgeExpiredGroups(env.DB, cutoffDate, cutoffIso);
-  if (removed) console.log(`Retention sweep removed ${removed} expired group(s)`);
+  if (removed.fileKeys.length) await deleteR2Files(env, removed.fileKeys);
+  if (removed.count) console.log(`Retention sweep removed ${removed.count} expired group(s)`);
   const removedTrees = await db.purgeExpiredTrees(env.DB, cutoffIso);
-  if (removedTrees) console.log(`Retention sweep removed ${removedTrees} expired gift showcase(s)`);
+  if (removedTrees.fileKeys.length) await deleteR2Files(env, removedTrees.fileKeys);
+  if (removedTrees.count) console.log(`Retention sweep removed ${removedTrees.count} expired gift showcase(s)`);
 }
 
 // The app can be mounted under a path prefix (env.BASE_PATH, e.g. "/secret-santa"

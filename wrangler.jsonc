@@ -18,6 +18,13 @@
       "database_id": "00000000-0000-0000-0000-000000000000"
     }
   ],
+  // Optional R2 bucket for gift file attachments (PDF, PNG, JPG, WebP up to 10 MB).
+  "r2_buckets": [
+    {
+      "binding": "FILES",
+      "bucket_name": "secret-santa-files"
+    }
+  ],
   // Per-IP rate limits for the two unauthenticated write endpoints.
   // namespace_id is an arbitrary integer that only has to be unique per Worker.
   "ratelimits": [

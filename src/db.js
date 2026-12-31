@@ -298,8 +298,12 @@ export async function purgeExpiredGroups(db, cutoffDate, cutoffIso, limit = 200)
     )
     .bind(cutoffDate, cutoffIso, limit)
     .all();
-  for (const row of results) await deleteGroup(db, row.id);
-  return results.length;
+  const fileKeys = [];
+  for (const row of results) {
+    fileKeys.push(...(await listGroupGiftFileKeys(db, row.id)));
+    await deleteGroup(db, row.id);
+  }
+  return { count: results.length, fileKeys };
 }
 
 export async function resetDraw(db, groupId) {
@@ -414,11 +418,38 @@ export async function getGiftByTokenHash(db, groupId, tokenHash) {
  * Returns the new row, or null if the group is no longer drawn.
  * Throws on UNIQUE violation if this santa already sent a gift.
  */
+export async function listGroupGiftFileKeys(db, groupId) {
+  const { results } = await db
+    .prepare('SELECT file_key FROM gifts WHERE group_id = ?1 AND file_key IS NOT NULL')
+    .bind(groupId)
+    .all();
+  return results.map((r) => r.file_key).filter(Boolean);
+}
+
+export async function listParticipantGiftFileKeys(db, groupId, pid) {
+  const { results } = await db
+    .prepare(
+      'SELECT file_key FROM gifts WHERE group_id = ?1 AND (santa_id = ?2 OR giftee_id = ?2) AND file_key IS NOT NULL',
+    )
+    .bind(groupId, pid)
+    .all();
+  return results.map((r) => r.file_key).filter(Boolean);
+}
+
+export async function listTreeGiftFileKeys(db, treeId) {
+  const { results } = await db
+    .prepare('SELECT file_key FROM tree_gifts WHERE tree_id = ?1 AND file_key IS NOT NULL')
+    .bind(treeId)
+    .all();
+  return results.map((r) => r.file_key).filter(Boolean);
+}
+
 export async function createGift(db, g) {
   const res = await db
     .prepare(
-      `INSERT INTO gifts (id, group_id, santa_id, giftee_id, token_hash, title, message, gift_url, wrap_style, created_at, updated_at)
-       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+      `INSERT INTO gifts (id, group_id, santa_id, giftee_id, token_hash, title, message, gift_url, wrap_style,
+                          file_key, file_name, file_type, file_size, created_at, updated_at)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
        WHERE EXISTS (SELECT 1 FROM groups WHERE id = ?2 AND status = 'drawn')`,
     )
     .bind(
@@ -431,6 +462,10 @@ export async function createGift(db, g) {
       g.message,
       g.giftUrl ?? null,
       g.wrapStyle || 'crimson',
+      g.fileKey ?? null,
+      g.fileName ?? null,
+      g.fileType ?? null,
+      g.fileSize ?? null,
       g.createdAt,
       g.updatedAt,
     )
@@ -519,8 +554,9 @@ export async function createGiftTree(db, tree, gifts) {
   ];
   const ins = db.prepare(
     `INSERT INTO tree_gifts
-       (id, tree_id, position, recipient_name, sender_name, title, message, gift_code, gift_url, wrap_style, created_at, updated_at, opened_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`,
+       (id, tree_id, position, recipient_name, sender_name, title, message, gift_code, gift_url, wrap_style,
+        file_key, file_name, file_type, file_size, created_at, updated_at, opened_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)`,
   );
   gifts.forEach((g, idx) => {
     stmts.push(
@@ -535,6 +571,10 @@ export async function createGiftTree(db, tree, gifts) {
         g.giftCode ?? null,
         g.giftUrl ?? null,
         g.wrapStyle || 'crimson',
+        g.fileKey ?? null,
+        g.fileName ?? null,
+        g.fileType ?? null,
+        g.fileSize ?? null,
         g.createdAt,
         g.updatedAt,
         g.openedAt ?? null,
@@ -554,8 +594,9 @@ export async function updateGiftTree(db, treeId, { title, subtitle, updatedAt },
   ];
   const ins = db.prepare(
     `INSERT INTO tree_gifts
-       (id, tree_id, position, recipient_name, sender_name, title, message, gift_code, gift_url, wrap_style, created_at, updated_at, opened_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`,
+       (id, tree_id, position, recipient_name, sender_name, title, message, gift_code, gift_url, wrap_style,
+        file_key, file_name, file_type, file_size, created_at, updated_at, opened_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)`,
   );
   gifts.forEach((g, idx) => {
     stmts.push(
@@ -570,6 +611,10 @@ export async function updateGiftTree(db, treeId, { title, subtitle, updatedAt },
         g.giftCode ?? null,
         g.giftUrl ?? null,
         g.wrapStyle || 'crimson',
+        g.fileKey ?? null,
+        g.fileName ?? null,
+        g.fileType ?? null,
+        g.fileSize ?? null,
         g.createdAt,
         g.updatedAt,
         g.openedAt ?? null,
@@ -610,6 +655,10 @@ export async function purgeExpiredTrees(db, cutoffIso, limit = 200) {
     .prepare('SELECT id FROM gift_trees WHERE updated_at < ?1 ORDER BY updated_at LIMIT ?2')
     .bind(cutoffIso, limit)
     .all();
-  for (const row of results) await deleteGiftTree(db, row.id);
-  return results.length;
+  const fileKeys = [];
+  for (const row of results) {
+    fileKeys.push(...(await listTreeGiftFileKeys(db, row.id)));
+    await deleteGiftTree(db, row.id);
+  }
+  return { count: results.length, fileKeys };
 }

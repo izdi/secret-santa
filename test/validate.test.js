@@ -4,11 +4,14 @@ import {
   ValidationError,
   checkExclusionLoad,
   cleanText,
+  contentDisposition,
+  detectFileType,
   nameKey,
   optionalEmail,
   optionalFutureDate,
   optionalHttpUrl,
   requiredEmail,
+  sanitizeFileName,
   singleLine,
   todayUtc,
   treeGiftsPayload,
@@ -152,4 +155,30 @@ test('treeGiftsPayload validates 1..8 standalone gifts and optional sender/code/
   assert.throws(() => treeGiftsPayload(Array.from({ length: 9 }, (_, i) => ({ recipientName: `P${i}`, message: 'Hi' }))), ValidationError);
   assert.throws(() => treeGiftsPayload([{ recipientName: '', message: 'Hi' }]), ValidationError);
   assert.throws(() => treeGiftsPayload([{ recipientName: 'Nina', message: 'Hi', giftUrl: 'javascript:alert(1)' }]), ValidationError);
+  // Message can be empty when a PDF/image file is attached for that gift index
+  const pdfOnly = treeGiftsPayload([{ recipientName: 'Nina', message: '' }], { fileIndices: new Set([0]) });
+  assert.equal(pdfOnly[0].message, '');
+});
+
+test('detectFileType checks magic bytes and rejects HTML/SVG/unknown', () => {
+  const pdf = new TextEncoder().encode('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n');
+  assert.equal(detectFileType(pdf), 'application/pdf');
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
+  assert.equal(detectFileType(png), 'image/png');
+  const jpg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1]);
+  assert.equal(detectFileType(jpg), 'image/jpeg');
+  const webp = new TextEncoder().encode('RIFF\x00\x00\x00\x00WEBPextra');
+  assert.equal(detectFileType(webp), 'image/webp');
+  assert.equal(detectFileType(new TextEncoder().encode('<html><script>alert(1)</script></html>')), null);
+  assert.equal(detectFileType(new TextEncoder().encode('<svg onload="alert(1)"></svg>')), null);
+});
+
+test('sanitizeFileName and contentDisposition handle Unicode names safely', () => {
+  assert.equal(sanitizeFileName('../../Подарок "СПА".PDF', 'application/pdf'), 'Подарок СПА.pdf');
+  assert.equal(sanitizeFileName('evil.html', 'application/pdf'), 'evil.pdf');
+  assert.equal(sanitizeFileName('', 'application/pdf'), 'gift-voucher.pdf');
+  const cdInline = contentDisposition('Подарок.pdf', { download: false });
+  assert.match(cdInline, /^inline; filename="[^"]+"; filename\*=UTF-8''/);
+  const cdDownload = contentDisposition('voucher.pdf', { download: true });
+  assert.match(cdDownload, /^attachment; filename="voucher\.pdf"/);
 });

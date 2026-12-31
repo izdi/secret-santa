@@ -28,10 +28,18 @@ export const LIMITS = Object.freeze({
   maxMessagesPerThread: 50,
   maxExclusions: 500,
   bodyBytes: 32 * 1024,
+  maxFileBytes: 10 * 1024 * 1024,
   email: 254,
 });
 
 export const WRAP_STYLES = Object.freeze(['crimson', 'emerald', 'midnight', 'gold']);
+
+export const FILE_EXTENSIONS = Object.freeze({
+  'application/pdf': '.pdf',
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/webp': '.webp',
+});
 
 const GROUP_ID_RE = /^[a-z0-9]{10}$/;
 const PARTICIPANT_ID_RE = /^[A-Za-z0-9_-]{16}$/;
@@ -222,7 +230,7 @@ export function optionalHttpUrl(value, label = 'Gift link', max = LIMITS.giftUrl
 }
 
 /** Validate 1..maxTreeGifts gift items for an "Under the Tree" showcase. */
-export function treeGiftsPayload(value) {
+export function treeGiftsPayload(value, { fileIndices = new Set(), existingFileIds = new Set() } = {}) {
   if (!Array.isArray(value)) throw new ValidationError('gifts must be an array');
   if (value.length === 0) throw new ValidationError('Add at least one gift');
   if (value.length > LIMITS.maxTreeGifts) {
@@ -236,17 +244,129 @@ export function treeGiftsPayload(value) {
     const id = item.id !== undefined && item.id !== null && item.id !== ''
       ? (isParticipantId(item.id) ? item.id : (() => { throw new ValidationError(`${label} id is invalid`); })())
       : null;
+    const removeFile = Boolean(item.removeFile);
+    const hasFile = fileIndices.has(idx) || (id !== null && existingFileIds.has(id) && !removeFile);
+    const message = hasFile
+      ? (optionalText(item.message, `${label} message`, LIMITS.giftMessage) ?? '')
+      : requiredText(item.message, `${label} message`, LIMITS.giftMessage);
     return {
       id,
       recipientName: singleLine(item.recipientName, `${label} recipient name`, LIMITS.participantName, true),
       senderName: singleLine(item.senderName, `${label} sender name`, LIMITS.treeSender, false),
       title: singleLine(item.title, `${label} title`, LIMITS.giftTitle, false),
-      message: requiredText(item.message, `${label} message`, LIMITS.giftMessage),
+      message,
       giftCode: singleLine(item.giftCode, `${label} gift code`, LIMITS.giftCode, false),
       giftUrl: optionalHttpUrl(item.giftUrl, `${label} link`, LIMITS.giftUrl),
       wrapStyle: wrapStyle(item.wrapStyle),
+      removeFile,
     };
   });
+}
+
+/**
+ * Inspect the leading magic bytes of an uploaded file. Only PDF, PNG, JPEG,
+ * and WebP are accepted (never HTML or SVG, preventing stored XSS).
+ */
+export function detectFileType(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 12) return null;
+  // %PDF-
+  if (
+    bytes[0] === 0x25 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x44 &&
+    bytes[3] === 0x46 &&
+    bytes[4] === 0x2d
+  ) {
+    return 'application/pdf';
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  // JPEG: FF D8 FF
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  // WebP: RIFF....WEBP
+  if (
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  return null;
+}
+
+/** Clean a user-supplied filename and guarantee the extension matches the detected MIME type. */
+export function sanitizeFileName(rawName, mimeType) {
+  const ext = FILE_EXTENSIONS[mimeType] || '';
+  const base = String(rawName || '')
+    .split(/[\\/]/)
+    .pop()
+    .normalize('NFC')
+    .replace(CONTROL_RE, '')
+    .replace(FORMAT_RE, '')
+    .replace(/["<>:|?*]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  let stem = base.replace(/\.[A-Za-z0-9]{1,8}$/, '').trim();
+  if (!stem) stem = mimeType === 'application/pdf' ? 'gift-voucher' : 'gift-image';
+  if ([...stem].length > 80) stem = [...stem].slice(0, 80).join('').trim();
+  return `${stem}${ext}`;
+}
+
+/** Validate a File / Blob upload and return { bytes, mimeType, fileName, size }. */
+export async function validateUploadedFile(file, label = 'Gift file') {
+  if (!file || typeof file.arrayBuffer !== 'function') {
+    throw new ValidationError(`${label} is invalid`);
+  }
+  if (Number(file.size) <= 0) {
+    throw new ValidationError(`${label} is empty`);
+  }
+  if (Number(file.size) > LIMITS.maxFileBytes) {
+    const mb = Math.round(LIMITS.maxFileBytes / (1024 * 1024));
+    throw new ValidationError(`${label} is too large (max ${mb} MB)`);
+  }
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  if (bytes.length === 0) throw new ValidationError(`${label} is empty`);
+  if (bytes.length > LIMITS.maxFileBytes) {
+    const mb = Math.round(LIMITS.maxFileBytes / (1024 * 1024));
+    throw new ValidationError(`${label} is too large (max ${mb} MB)`);
+  }
+  const mimeType = detectFileType(bytes);
+  if (!mimeType) {
+    throw new ValidationError(`${label} must be a PDF, PNG, JPG, or WebP file`);
+  }
+  const fileName = sanitizeFileName(file.name, mimeType);
+  return { bytes, mimeType, fileName, size: bytes.length };
+}
+
+/** Safe Content-Disposition header value (ASCII fallback + UTF-8 filename* per RFC 5987). */
+export function contentDisposition(fileName, { download = false } = {}) {
+  const mode = download ? 'attachment' : 'inline';
+  const ascii = String(fileName || 'gift')
+    .replace(/[^\x20-\x7E]/g, '_')
+    .replace(/["\\;]/g, '_')
+    .trim() || 'gift';
+  const encoded = encodeURIComponent(String(fileName || 'gift'))
+    .replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `${mode}; filename="${ascii}"; filename*=UTF-8''${encoded}`;
 }
 
 export function isGroupId(value) {
